@@ -1,12 +1,12 @@
 name: hermes-axiom-agent
 title: Axiom Agent
 version: "0.1.0"
-description: "Adds the nine-article Axiom Doctrine and reports enabled enforcer plugins. Enforces nothing itself."
+description: "Adds the nine-article Axiom Doctrine, reports enabled enforcer plugins, keeps a hash-chained audit log of approval prompts and offers a signed approval bridge. Enforces nothing itself."
 author: Percy Keith Stewart
 license: MIT
 api_version: 1
 provides_tools: []
-provides_hooks: [pre_llm_call]
+provides_hooks: [pre_llm_call, pre_approval_request, post_approval_response]
 config_schema:
   inject:
     type: bool
@@ -17,3 +17,7 @@ config_schema:
     choices: [compact, full]
     default: compact
     description: "Compact is capped at 1800 characters; full at 4000. Owner additions have a separate 800-character cap."
+  audit_approvals:
+    type: bool
+    default: true
+    description: "Record each Hermes approval request and response in <HERMES_HOME>/axiom/audit_chain.jsonl, and send held actions to AXIOM_APPROVAL_WEBHOOK_URL when it is set."

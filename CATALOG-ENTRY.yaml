@@ -3,13 +3,13 @@ title: Axiom Agent
 repo: https://github.com/percyhendrux123-prog/hermes-axiom-agent
 sha: "1861b7820d5866e36b07dc54bb647f9eefa94bd5"
 version: "0.1.0"
-description: "Adds the nine-article Axiom Doctrine and reports enabled enforcer plugins. Enforces nothing itself. Reads optional owner additions and user-plugin manifest metadata; makes no external calls or writes."
+description: "Adds the nine-article Axiom Doctrine, reports enabled enforcer plugins, keeps a hash-chained audit log of approval prompts and offers a signed approval bridge. Enforces nothing itself. Writes only under <HERMES_HOME>/axiom; its one external call is an optional POST of held-action summaries to AXIOM_APPROVAL_WEBHOOK_URL."
 maintainer: percyhendrux123-prog
 tier: community
 category: automation
 platforms: [linux, macos]
 capabilities:
   provides_tools: []
-  provides_hooks: [pre_llm_call]
+  provides_hooks: [pre_llm_call, pre_approval_request, post_approval_response]
   provides_middleware: []
   requires_env: []

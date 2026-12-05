@@ -25,13 +25,18 @@ def test_context_caps_and_article_parity_for_every_runtime_combination(tmp_path)
                                                   for article in doctrine.articles)
 
 
+WRITER_MODULES = {'audit_chain.py', 'bridge.py', 'audit_service.py'}
+
+
 def test_runtime_imports_and_operations_stay_read_only():
+    # The doctrine report stays read-only; the audit chain and bridge are the only writers.
     allowed_imports = {'dataclasses', 'pathlib', 're', 'stat', 'hermes_constants',
                        'os', 'codecs', 'errno'}
     forbidden_calls = {'write_text', 'write_bytes', 'mkdir', 'unlink', 'rename', 'replace',
                        'register_tool', 'register_middleware', 'set_config', 'dispatch_tool',
                        'system', 'popen', 'eval', 'exec'}
-    files = [ROOT / '__init__.py', *sorted((ROOT / 'axiom_agent').glob('*.py'))]
+    files = [path for path in sorted((ROOT / 'axiom_agent').glob('*.py'))
+             if path.name not in WRITER_MODULES]
     for path in files:
         tree = ast.parse(path.read_text(encoding='utf-8'))
         for node in ast.walk(tree):
@@ -46,6 +51,30 @@ def test_runtime_imports_and_operations_stay_read_only():
                     assert all(keyword.arg != 'mode' or keyword.value.value == 'r' for keyword in node.keywords)
 
 
+def test_writer_modules_use_stdlib_only_and_never_shell_out_or_delete():
+    allowed_imports = {'base64', 'csv', 'dataclasses', 'datetime', 'fcntl', 'hashlib', 'hmac',
+                       'html', 'io', 'json', 'os', 'pathlib', 're', 'secrets', 'shlex', 'stat',
+                       'threading', 'time', 'urllib.error', 'urllib.parse', 'urllib.request',
+                       'hermes_constants'}
+    forbidden_calls = {'unlink', 'remove', 'rmdir', 'rmtree', 'rename', 'replace', 'system',
+                       'popen', 'eval', 'exec', 'register_tool', 'register_middleware',
+                       'set_config', 'dispatch_tool', 'print', 'chmod'}
+    files = [ROOT / '__init__.py', *(ROOT / 'axiom_agent' / name for name in sorted(WRITER_MODULES))]
+    for path in files:
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                assert all(name.name in allowed_imports for name in node.names), path.name
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                assert node.module in allowed_imports, path.name
+            elif isinstance(node, ast.Call):
+                name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, 'id', '')
+                assert name not in forbidden_calls, (path.name, name)
+    # Only the bridge may open a network connection.
+    for name in WRITER_MODULES - {'bridge.py'}:
+        assert 'urllib' not in (ROOT / 'axiom_agent' / name).read_text(encoding='utf-8')
+
+
 def test_catalog_is_a_draft_with_only_the_registered_capabilities():
     entry = yaml.safe_load((ROOT / 'CATALOG-ENTRY.yaml').read_text(encoding='utf-8'))
     manifest = yaml.safe_load((ROOT / 'plugin.yaml').read_text(encoding='utf-8'))
@@ -54,7 +83,8 @@ def test_catalog_is_a_draft_with_only_the_registered_capabilities():
     assert entry['name'] == manifest['name']
     assert entry['version'] == manifest['version'] == '0.1.0'
     assert 'enforces nothing itself' in entry['description'].lower()
-    assert entry['capabilities'] == {'provides_tools': [], 'provides_hooks': ['pre_llm_call'],
+    assert entry['description'].startswith(manifest['description'])
+    assert entry['capabilities'] == {'provides_tools': [], 'provides_hooks': manifest['provides_hooks'],
                                      'provides_middleware': [], 'requires_env': []}
 
 
