@@ -262,8 +262,14 @@ All under `<HERMES_HOME>/axiom/`, files 0600, one JSON object per line:
 - `ledger.jsonl`: `TAINT`, `SCOPE_BIND`, `REDACT`, `WOULD_REDACT`.
 - `standing.json`: `actors.<actor>.failures` for Article I blocks.
 - `manifests/<task_id>.json`: the scope stored for each kanban card.
-- `sessions/<hash>.json` and `counts.json`: bound subagent scopes and per-scope
-  call counts (counts keep the newest 4,096 scopes; session files are not pruned).
+- `sessions/<hash>.json` and `counts-log.json` / `counts-enforce.json`: bound
+  subagent scopes (written once, never replaced) and per-scope call counts. Log
+  and enforce count separately, so a day of logging does not start enforcement
+  pre-spent. A count file holds 4,096 scopes; when full, scopes idle for 7 days
+  are pruned, and if it is still full the gate fails closed rather than reset a
+  live quota. A `tool_call` batch is charged one call plus one per inner call.
+- These files live next to the shared `kanban.db` (the Hermes root), so every
+  profile home reads the same bindings and counts.
 
 Session ids are stored only as a 12-character hash prefix.
 
@@ -273,26 +279,46 @@ Session ids are stored only as a 12-character hash prefix.
   host dies (fail open on the host side). The gates catch their own errors and
   fail closed, but they cannot act if Hermes never calls them, including in
   Hermes's safe-worker mode, which disables plugin hooks.
-- **Browser actions.** Browser and computer-use tools count as untrusted reads and
-  are scanned for secrets as outbound, but they are not held as consequential in a
-  tainted turn, so a form submitted through the browser after reading a page is
-  not held by Article II.
+- **Who is calling.** Identity comes from positive evidence only: a binding written
+  at `subagent_start`, a kanban task (`HERMES_KANBAN_TASK` or the board's
+  `owner_admitted` event for a card the board shows as created), or a top-level,
+  non-kanban session in Hermes's session store (the owner). Anything else is
+  UNBOUND and allowed nothing. `subagent_start` is an observer hook: a failed bind
+  cannot stop the child from starting, but its calls are then refused.
+- **Confinement is not isolation.** Scoped sessions are refused calls that name
+  the governance files, Hermes config, plugins, `kanban.db` or `state.db`. That is
+  a string check on tool arguments inside one user account, not process or
+  filesystem isolation: a program a scoped session may run could still reach those
+  files by other means. Article I confinement is ADVISED on that point.
+- **Browser actions.** Browser, computer-use and URL-attach tools are untrusted
+  reads and also EXTERNAL actions: scanned for secrets as outbound, held in a
+  tainted turn, and refused to scopes that cannot send externally.
 - **Terminal and code.** A command is read-only only when it is one simple command
   from a short list with no shell metacharacters; anything else counts as
   consequential. Secrets are scanned only when the command or code names a
   network client, so a secret sent by a program the command runs indirectly is not
   seen.
 - **Kanban card scope.** The card's scope file is written by `post_tool_call`, an
-  observer. If that write fails, the worker starts under the `kanban_worker`
-  default, which the owner should keep no broader than any scoped parent. The
-  failure is recorded.
-- **Unknown tools.** New tools are classified by name. Unknown names count as
-  consequential and level L1; an outbound tool whose name has no send/post/reply
-  style verb is not treated as outbound.
+  observer. If that write fails for a card a scoped worker created, its worker is
+  UNBOUND (allowed nothing); an owner-created card gets the `kanban_worker`
+  default. The failure is recorded.
+- **Unknown tools.** Every call is classified by its effect: READ, WRITE, EXTERNAL
+  or MONEY. A tool not recognised as a read or local write is EXTERNAL (level L2),
+  and a name with a payment word is MONEY (L3). A malformed `tool_call` wrapper is
+  judged as an unknown, EXTERNAL call.
 - **Detection.** Pattern detection misses secrets with no known shape and no
   keyword nearby, and can flag look-alikes. Use `protected_patterns.txt` for
   owner-specific values.
 - **State.** Taint lives in memory per plugin instance; a restart starts it clean.
+  Live taint is never evicted: when the book is full it saturates and holds every
+  consequential call until restart. Hermes's session finalize, reset and delete
+  hooks retire a closed session's taint.
+- **Card and SSN look-alikes.** A bare digit run counts as a card number only with
+  card context nearby, a card-style grouping or a card field name, plus a real
+  issuer prefix, length and Luhn check; a dashed SSN shape needs SSN context or
+  field. 40-character git object ids are not treated as secrets. Seeded benign
+  fixtures (ticket ids, inventory ids, changelog SHAs, 1,000 each) produce no hits
+  in the tests.
 - **Hot install.** Restart Hermes after enabling this plugin. On a long-running
   Hermes process that loaded it through `hermes plugins enable` without a
   restart, the parent session's calls were gated but its subagent's tool calls

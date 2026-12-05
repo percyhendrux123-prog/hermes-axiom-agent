@@ -3,6 +3,11 @@
 ## Unreleased
 
 - Labels rise only on evidence (H73): LOADED / TESTED (gate + named test) / ENFORCED (TESTED + a live BLOCK/HOLD on record). Advisors, nudges and recorders read LOADED at most. Replaces LOG-ONLY and the install-state ENFORCED.
+- A877r review fixes. Article I: identity from positive evidence only (binding, kanban task with a board `created` record, or a top-level session in Hermes's store); everything else UNBOUND. Bindings, manifests, counts and standing live next to the shared `kanban.db`, written once and never replaced. Scoped sessions may not touch governance files, config or plugins (string check, ADVISED as confinement). Calls are classified by effect (READ / WRITE / EXTERNAL / MONEY); unknown means EXTERNAL.
+- Article II: taint never evicted (saturates, fails closed); session finalize/reset/delete hooks clear a closed session. `read_email` style tools count as reads and taint; `webhook_ingest` is inbound.
+- Article IX: redaction covers `tool_call`-wrapped writes and V4A patch targets; keys and integer leaves are scanned; PAN and dashed SSN need context, grouping or field name; git object ids are not secrets.
+- Audit records carry a label and `manifest_sha256`, never raw manifests or profile text; stored manifests are validated exactly. Separate log/enforce counts; batches charged per inner call; bounded locks.
+- Native-host check (`tests/hermes_runtime_check.py`): 13 checks incl. interactive approve/deny, approve+modify compose and unbound sessions, under isolation off and host.
 
 ## 0.2.0
 
