@@ -61,8 +61,8 @@ def test_catalog_is_a_draft_with_only_the_registered_capabilities():
 
 
 def test_enforcers_are_stdlib_only_and_never_reach_the_network_or_a_shell():
-    allowed = {'collections', 'contextlib', 'dataclasses', 'datetime', 'fcntl', 'fnmatch', 'hashlib', 'json', 'math',
-               'os', 'pathlib', 're', 'sqlite3', 'stat', 'sys', 'threading', 'time', 'typing', 'uuid'}
+    allowed = {'atexit', 'collections', 'contextlib', 'dataclasses', 'datetime', 'fcntl', 'fnmatch', 'hashlib', 'json', 'math',
+               'os', 'pathlib', 'queue', 're', 'sqlite3', 'stat', 'sys', 'threading', 'time', 'typing', 'uuid'}
     for path in sorted((ROOT / 'axiom_agent' / 'enforce').glob('*.py')):
         tree = ast.parse(path.read_text(encoding='utf-8'))
         for node in ast.walk(tree):

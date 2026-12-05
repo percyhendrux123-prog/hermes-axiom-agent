@@ -138,7 +138,7 @@ def test_stdlib_wrapper_parser_accepts_multiline_arguments(monkeypatch):
 
 
 # ----------------------------------------------------------------------------- F5 todo spellings
-@pytest.mark.parametrize('name', ['todo', 'todo_list', 'TODO_LIST'])
+@pytest.mark.parametrize('name', ['todo', 'todo_list'])
 def test_todo_writes_are_redacted_under_either_spelling(home, name):
     enforcer = make(home)
     args = {'todos': [{'id': '1', 'content': f'rotate {FAKE["OPENAI_KEY"]}', 'status': 'pending'}]}
@@ -169,9 +169,11 @@ def test_a_failed_audit_append_never_changes_a_decision(home, monkeypatch, capsy
 
     def broken(path, record):
         raise OSError('disk full')
-    monkeypatch.setattr('axiom_agent.enforce.runtime.append_jsonl', broken)
+    common.AUDIT.flush(5.0)
+    monkeypatch.setattr('axiom_agent.enforce.common.append_jsonl', broken)
     assert enforcer.gate('send_message', {'text': FAKE['OPENAI_KEY']}, session_id='s', turn_id='t') == expected
     assert enforcer.gate('read_file', {'path': 'notes.md'}, session_id='s', turn_id='t') is None
+    assert common.AUDIT.flush(5.0)
     assert 'audit append to refusals.jsonl failed' in capsys.readouterr().err
 
 

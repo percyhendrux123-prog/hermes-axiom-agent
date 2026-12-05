@@ -215,16 +215,18 @@ def redact_v4a(text: str, protected=()):
     findings = scan(text, protected, 'patch')
     if not findings:
         return text, []
-    starts, offset = [], 0
-    for line in text.splitlines(keepends=True):
-        starts.append(offset)
-        offset += len(line)
+    # Line boundaries exactly as the consumer reads them (A877r4 F5): Hermes's parse_v4a_patch
+    # splits on LF only and strips one trailing CR per line. Offsets are kept, so a finding is
+    # placed on the same line the consumer will see; CR, VT, FF, NEL, LS/PS are line content.
+    spans, offset = [], 0
+    for raw in text.split('\n'):
+        content = raw[:-1] if raw.endswith('\r') else raw
+        spans.append((offset, offset + len(content)))
+        offset += len(raw) + 1
     for finding in findings:
-        index = max(i for i, s in enumerate(starts) if s <= finding.start)
-        line_start = starts[index]
-        line_end = starts[index + 1] if index + 1 < len(starts) else len(text)
+        line_start, line_end = next((s, e) for s, e in reversed(spans) if s <= finding.start)
         line = text[line_start:line_end]
-        if (finding.end > line_start + len(line.rstrip('\r\n')) or not line.startswith('+')
+        if (finding.end > line_end or not line.startswith('+')
                 or line.startswith('+++') or finding.start == line_start):
             raise UnsafeRedaction(finding.rule)
     return redact_text(text, findings), findings

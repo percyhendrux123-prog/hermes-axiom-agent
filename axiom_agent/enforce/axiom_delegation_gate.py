@@ -48,7 +48,17 @@ _KEYS = {'allowed_tools', 'max_standing_level', 'can_send_external', 'max_tool_c
 # Tools that run programs or control processes. A scope may list them (by name or by a pattern that
 # matches them, such as ``*``) only with an explicit ``"allow_execution": true`` (A877r3 F2).
 EXECUTION_TOOLS = ('terminal', 'execute_code', 'process_manage', 'process')
-_STORED_KEYS = {'layers', 'max_standing_level', 'can_send_external', 'max_tool_calls', 'label'}
+# Stored bindings are versioned (A877r4 F2). Version 2 carries the execution opt-in; a binding
+# without it predates the opt-in and is refused (fail closed), never read with old defaults.
+STORED_VERSION = 2
+_STORED_KEYS = {'v', 'layers', 'max_standing_level', 'can_send_external', 'max_tool_calls', 'label',
+                'allow_execution'}
+
+
+def reaches_execution(patterns) -> bool:
+    """True when any allow-list pattern matches a command-execution tool, compared case-folded so
+    a pattern that differs only in case still needs the opt-in (conservative)."""
+    return any(fnmatchcase(x, p.lower()) for p in patterns for x in EXECUTION_TOOLS)
 # Labels are built from fixed words and validated profile names only, never free text.
 LABEL_RX = re.compile(r'[a-z_]+(:[a-z0-9_.-]{1,64})?')       # fullmatch only
 PROFILE_RX = re.compile(r'[a-z0-9][a-z0-9_.-]{0,63}')         # fullmatch only
@@ -62,6 +72,7 @@ class ScopeManifest:
     can_send_external: bool = True
     max_tool_calls: int = UNLIMITED
     label: str = 'owner'
+    allow_execution: bool = True
     extra: dict = field(default_factory=dict, compare=False)
 
     @classmethod
@@ -84,8 +95,7 @@ class ScopeManifest:
             raise ConfigError(f'{label}: allowed_tools must be a non-empty list of names/patterns')
         if not isinstance(execution, bool):
             raise ConfigError(f'{label}: allow_execution must be true or false')
-        wide = [t for t in tools if any(fnmatchcase(x, t.strip().lower()) for x in EXECUTION_TOOLS)]
-        if wide and not execution:
+        if reaches_execution([t.strip() for t in tools]) and not execution:
             raise ConfigError(f'{label}: allowed_tools reaches command execution; set allow_execution: true '
                               'to opt in')
         if level not in LEVELS:
@@ -94,19 +104,22 @@ class ScopeManifest:
             raise ConfigError(f'{label}: can_send_external must be true or false')
         if not isinstance(calls, int) or isinstance(calls, bool) or calls < 0:
             raise ConfigError(f'{label}: max_tool_calls must be a non-negative integer')
-        return cls((tuple(t.strip().lower() for t in tools),), LEVELS[level], external, calls, label)
+        return cls((tuple(t.strip() for t in tools),), LEVELS[level], external, calls, label, execution)
 
     def narrow(self, child: 'ScopeManifest', label: str) -> 'ScopeManifest':
         """The child's effective scope: never broader than self on any axis."""
         return ScopeManifest(self.layers + child.layers,
                              min(self.max_standing_level, child.max_standing_level),
                              self.can_send_external and child.can_send_external,
-                             min(self.max_tool_calls, child.max_tool_calls), label)
+                             min(self.max_tool_calls, child.max_tool_calls), label,
+                             self.allow_execution and child.allow_execution)
 
     def allows_tool(self, tool: str) -> bool:
         # Exact registered identity only: a namespaced tool never inherits a built-in's permission
         # through its last segment (A877r3 F3).
         name = tool_base(tool)
+        if not self.allow_execution and name in EXECUTION_TOOLS:
+            return False
         return all(any(fnmatchcase(name, p) for p in layer) for layer in self.layers)
 
     @property
@@ -114,7 +127,8 @@ class ScopeManifest:
         return self.label == 'owner'
 
     def to_json(self) -> dict:
-        return {'layers': [list(layer) for layer in self.layers],
+        return {'v': STORED_VERSION, 'allow_execution': self.allow_execution,
+                'layers': [list(layer) for layer in self.layers],
                 'max_standing_level': f'L{self.max_standing_level}',
                 'can_send_external': self.can_send_external,
                 'max_tool_calls': self.max_tool_calls, 'label': self.label}
@@ -123,17 +137,22 @@ class ScopeManifest:
     def from_json(cls, data) -> 'ScopeManifest':
         """A stored binding, validated exactly: no coercion, no extra keys, no owner label."""
         if not isinstance(data, dict) or set(data) != _STORED_KEYS:
-            raise ConfigError('stored manifest is malformed')
+            raise ConfigError('stored manifest is malformed or predates the execution opt-in')
+        if data['v'] != STORED_VERSION or type(data['v']) is not int or not isinstance(data['allow_execution'], bool):
+            raise ConfigError('stored manifest version is not supported')
         layers, level = data['layers'], data['max_standing_level']
         external, calls, label = data['can_send_external'], data['max_tool_calls'], data['label']
         if (not isinstance(layers, list) or not layers
                 or not all(isinstance(layer, list) and layer for layer in layers)
-                or not all(isinstance(p, str) and p and p == p.strip().lower() for layer in layers for p in layer)
+                or not all(isinstance(p, str) and p and p == p.strip() for layer in layers for p in layer)
                 or level not in LEVELS or not isinstance(external, bool) or not isinstance(calls, int)
                 or isinstance(calls, bool) or calls < 0 or not isinstance(label, str)
                 or not LABEL_RX.fullmatch(label) or label == 'owner'):
             raise ConfigError('stored manifest is malformed')
-        return cls(tuple(tuple(layer) for layer in layers), LEVELS[level], external, calls, label)
+        # Layers intersect: a narrowed child may keep a parent pattern such as ``terminal`` while
+        # allow_execution is False. allows_tool refuses execution tools whenever the flag is off.
+        return cls(tuple(tuple(layer) for layer in layers), LEVELS[level], external, calls, label,
+                   data['allow_execution'])
 
 
 def load_scopes(path: Path) -> dict[str, ScopeManifest]:
@@ -219,7 +238,7 @@ def check_delegation(parent: ScopeManifest, tool: str, args: dict) -> Verdict:
     for holder in [args] + [t for t in args.get('tasks') or [] if isinstance(t, dict)]:
         sets = holder.get('toolsets')
         if isinstance(sets, list):
-            requested.extend(str(s).lower() for s in sets)
+            requested.extend(str(s) for s in sets)
         elif sets is not None:
             return Verdict(False, 'MALFORMED_DELEGATION', 'toolsets must be a list')
     # A restricted parent cannot vouch for a whole toolset unless its allow-list names it.
@@ -256,9 +275,9 @@ def child_manifest_for_card(parent: ScopeManifest, scopes: dict, assignee) -> Sc
     label = f'kanban:{assignee}' if named else 'kanban:default'
     if parent.is_owner:
         return ScopeManifest(base.layers, base.max_standing_level, base.can_send_external,
-                             base.max_tool_calls, label)
+                             base.max_tool_calls, label, base.allow_execution)
     return parent.narrow(base, label)
 
 
 UNBOUND = ScopeManifest(layers=((),), max_standing_level=0, can_send_external=False, max_tool_calls=0,
-                        label='unbound')
+                        label='unbound', allow_execution=False)

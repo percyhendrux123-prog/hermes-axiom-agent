@@ -169,7 +169,7 @@ def test_tool_classification():
     # Exact identity (A877r3 F3): no prefix is stripped; legacy aliases map to the host's names.
     assert norm('mcp__browser_exec') == 'mcp__browser_exec'
     assert norm('connectors__gmail__send_email') == 'connectors__gmail__send_email'
-    assert norm(' TODO ') == 'todo_list' and norm('cronjob') == 'cronjob_manage' and norm('process') == 'process_manage'
+    assert norm('todo') == 'todo_list' and norm(' TODO ') == ' TODO ' and norm('Todo') == 'Todo' and norm('cronjob') == 'cronjob_manage' and norm('process') == 'process_manage'
     assert norm(None) == ''
     assert common.is_outbound('send_message')
     assert common.is_outbound(norm('mcp__pkfit_coachapp__reply_to_checkin'))
@@ -423,6 +423,8 @@ def make(home, mode='enforce', env=None, ctx=None):
 
 
 def records(home, name):
+    from axiom_agent.enforce.common import AUDIT
+    assert AUDIT.flush(5.0)
     path = home / 'axiom' / name
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 

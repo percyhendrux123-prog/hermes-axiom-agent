@@ -3,6 +3,7 @@
 Nothing here stores raw tool arguments. Events carry rule ids, tool names, hashed session ids and
 SHA-256 digests of matched snippets only.
 """
+import atexit
 import contextlib
 from datetime import datetime, timezone
 import fcntl
@@ -10,8 +11,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import stat
+import sys
 import threading
 import time
 import uuid
@@ -109,19 +112,86 @@ AUDIT_LINE_CAP = 16 * 1024
 
 
 def append_jsonl(path: Path, record: dict) -> None:
-    """Append one record with a single ``O_APPEND`` write and no lock (A877r3 F7): telemetry never
-    waits on another writer, so a held or slow audit file cannot change a gate decision. One
-    ``write`` of a capped line is positioned atomically at end of file by the kernel."""
+    """Append one record with a single ``O_APPEND`` write and no lock. Called only from the
+    AuditWriter thread (A877r4 F7), so a slow or stuck file stalls that thread, never a gate
+    callback. One ``write`` of a capped line is positioned atomically at end of file."""
     line = (json.dumps(record, ensure_ascii=False, sort_keys=True) + '\n').encode('utf-8', 'surrogatepass')
     if len(line) > AUDIT_LINE_CAP:
         line = (json.dumps({k: record[k] for k in ('ts', 'plugin', 'article', 'verdict', 'rule', 'tool')
                             if k in record} | {'truncated': True}, sort_keys=True) + '\n').encode()
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         os.fchmod(fd, 0o600)
         os.write(fd, line)
     finally:
         os.close(fd)
+
+
+class AuditWriter:
+    """Bounded asynchronous audit writer (A877r4 F7). A gate callback only enqueues a record
+    (``put_nowait``, no I/O, no wait); one daemon thread opens, writes and closes the file and
+    reports failures. When the queue is full the record is dropped and counted, so a slow or
+    stuck disk never delays a decision or trips the host's callback timeout. Quota and standing
+    mutations do not go through here; they keep their own bounded locks."""
+
+    def __init__(self, maxsize: int = 1024):
+        self._queue: queue.Queue = queue.Queue(maxsize=maxsize)
+        self._start = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._pid = os.getpid()
+        self.dropped = 0
+        self.failed = 0
+
+    def submit(self, path, record: dict) -> bool:
+        self._ensure()
+        try:
+            self._queue.put_nowait((Path(path), record))
+            return True
+        except queue.Full:
+            self.dropped += 1
+            return False
+
+    def _ensure(self) -> None:
+        thread = self._thread
+        if thread is not None and thread.is_alive() and self._pid == os.getpid():
+            return
+        with self._start:
+            if self._pid != os.getpid():          # forked child: the parent's thread is not ours
+                self._queue = queue.Queue(maxsize=self._queue.maxsize)
+                self._pid = os.getpid()
+                self._thread = None
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, name='axiom-audit', daemon=True)
+                self._thread.start()
+
+    def _run(self) -> None:
+        q = self._queue
+        while True:
+            path, record = q.get()
+            try:
+                append_jsonl(path, record)
+            except Exception:
+                self.failed += 1
+                try:
+                    print(f'axiom-agent: audit append to {path.name} failed', file=sys.stderr)
+                except Exception:
+                    pass
+            finally:
+                q.task_done()
+
+    def pending(self) -> int:
+        return self._queue.unfinished_tasks
+
+    def flush(self, timeout: float = 2.0) -> bool:
+        """Wait (bounded) until queued records are written. For tests and shutdown only."""
+        deadline = time.monotonic() + timeout
+        while self._queue.unfinished_tasks and time.monotonic() < deadline:
+            time.sleep(0.002)
+        return not self._queue.unfinished_tasks
+
+
+AUDIT = AuditWriter()
+atexit.register(AUDIT.flush, 0.5)
 
 
 def read_capped(path: Path, cap: int = CONFIG_CAP) -> str | None:
@@ -204,10 +274,11 @@ LEGACY_ALIASES = {'todo': 'todo_list', 'cronjob': 'cronjob_manage', 'process': '
 
 
 def norm_tool(name) -> str:
-    """The exact registered tool name, lower-cased, with Hermes's legacy aliases applied. No prefix
-    is stripped (A877r3 F3): ``mcp__srv__read_file`` stays a namespaced external tool and never
-    inherits ``read_file``'s identity."""
-    text = str(name or '').strip().lower()
+    """The literal registered tool name, exactly as the host registry keys it, with only Hermes's
+    own (case-sensitive) legacy aliases applied. No prefix is stripped and no case is folded
+    (A877r3/r4 F3): ``Read_File`` and ``mcp__srv__read_file`` are distinct tools and never inherit
+    ``read_file``'s scope or effect."""
+    text = name if isinstance(name, str) else str(name or '')
     return LEGACY_ALIASES.get(text, text)
 
 
@@ -279,11 +350,11 @@ def tool_base(tool: str) -> str:
 
 def tool_words(tool: str) -> str:
     """The last ``__`` segment, used only for word heuristics (outbound, money, inbound)."""
-    return norm_tool(tool).rsplit('__', 1)[-1]
+    return norm_tool(tool).lower().rsplit('__', 1)[-1]
 
 
 def is_browserish(tool: str) -> bool:
-    return bool(BROWSERISH_RX.search(tool))
+    return bool(BROWSERISH_RX.search(str(tool).lower()))
 
 
 def is_outbound(tool: str) -> bool:
@@ -405,7 +476,7 @@ def untrusted_source(tool: str, args: dict) -> str | None:
         return 'code_fetch' if CODE_UNTRUSTED_RX.search(command_text(tool, args)) else None
     if is_outbound(tool) and not is_browserish(tool) and not (_parts(tool_words(tool)) & INBOUND_WORDS):
         return None
-    match = UNTRUSTED_RX.search(tool)
+    match = UNTRUSTED_RX.search(str(tool).lower())
     if not match:
         return None
     token = match.group(1)

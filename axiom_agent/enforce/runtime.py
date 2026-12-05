@@ -19,12 +19,11 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import sys
 import threading
 import time
 
 from .common import (CONFIG_CAP, LEDGER, MALFORMED_WRAPPER, MANIFESTS, PROTECTED, REFUSALS, SCOPES, STANDING,
-                     ConfigError, append_jsonl, callback_budget, inner_calls, is_network_egress, locked,
+                     AUDIT, ConfigError, callback_budget, inner_calls, is_network_egress, locked,
                      mode_is_valid, norm_tool, now_utc, read_capped, resolve_mode, sha256, short_id, state_dir,
                      tool_base, within, wrapper_entries, write_json_atomic, write_json_new)
 from .axiom_delegation_gate import (DEFAULTS, TASK_ID_RX, UNBOUND, Roots, ScopeManifest, check_call,
@@ -71,12 +70,10 @@ class Enforcer:
     def _record(self, state, name: str, **fields) -> None:
         fields.setdefault('ts', now_utc())
         fields.setdefault('plugin', PLUGIN)
-        try:
-            append_jsonl(state / name, fields)
-        except Exception:
-            # Telemetry is off the decision path (A877r3 F7): a failed append never changes the
-            # disposition. The miss is visible as a gap in the record and on stderr.
-            print(f'axiom-agent: audit append to {name} failed', file=sys.stderr)
+        # Telemetry is off the decision path (A877r4 F7): the callback only enqueues; a bounded
+        # background writer does the file I/O and reports failures. A slow, failed or saturated
+        # audit write never changes or delays the disposition.
+        AUDIT.submit(state / name, fields)
 
     def _safe_record(self, name: str, **fields) -> None:
         try:
@@ -536,7 +533,8 @@ class Enforcer:
             label = f'subagent:{child_role if child_role in ROLES else "other"}'
             base = scopes['subagent']
             child = ScopeManifest(base.layers, base.max_standing_level, base.can_send_external,
-                                  base.max_tool_calls, label) if parent.is_owner else parent.narrow(base, label)
+                                  base.max_tool_calls, label, base.allow_execution) \
+                if parent.is_owner else parent.narrow(base, label)
             created = self._bind(self._session_file(shared, str(child_session_id)), {'manifest': child.to_json()})
             # On SCOPE_BIND_EXISTS the stored binding stands; the rejected proposal is not described.
             described = {'label': label, 'manifest_sha256': sha256(json.dumps(child.to_json(), sort_keys=True))} \

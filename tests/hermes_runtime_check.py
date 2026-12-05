@@ -73,8 +73,17 @@ class Run:
         return str(handle_function_call(tool, args, task_id='axiom-check', **ids))
 
     def refusals(self):
+        """Audit is written by a background writer (A877r4 F7), possibly in the plugin host
+        process: wait (bounded) until the file stops growing before reading it."""
         path = self.home / 'axiom' / 'refusals.jsonl'
-        if not path.exists():
+        size, deadline = -1, time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            now = path.stat().st_size if path.is_file() else 0
+            if now == size:
+                break
+            size = now
+            time.sleep(0.05)
+        if not path.is_file():
             return []
         return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
 
@@ -103,8 +112,8 @@ class Run:
                        isolation_mode() == ISOLATION_HOST and bool(ours) and not in_process)
         else:
             self.check('isolation off -> gates run in process', bool(in_process))
-        text = (self.home / 'axiom' / 'refusals.jsonl').read_text(encoding='utf-8') \
-            if (self.home / 'axiom' / 'refusals.jsonl').exists() else ''
+        path = self.home / 'axiom' / 'refusals.jsonl'
+        text = path.read_text(encoding='utf-8') if path.is_file() else ''
         self.check('records hold no raw secret or raw session id',
                    FAKE_KEY not in text and 'owner-1' not in text and 'worker-1' not in text)
 
@@ -238,6 +247,83 @@ def owner(r: Run):
             unsafe.read_text() == f'hello {FAKE_KEY}\n' and r.last_rule() == 'UNSAFE_PATCH_REDACTION'
             and 'Article IX' in result)
 
+    # F5: the consumer's line boundaries. Python splitlines() would start a new '+' line at \f;
+    # Hermes's parser reads one context line, so rewriting it would change the match: refuse.
+    sneaky = work / 'notes-ff.md'
+    sneaky.write_text(f'ctx\f+key {FAKE_KEY}\nbye\n')
+    r.run('read_file', {'path': str(sneaky)}, session_id='owner-1', turn_id='t8', tool_call_id='x-read3')
+    ff = f'*** Begin Patch\n*** Update File: {sneaky}\n@@\n ctx\f+key {FAKE_KEY}\n-bye\n+later\n*** End Patch\n'
+    result = r.run('patch', {'mode': 'patch', 'patch': ff}, session_id='owner-1', turn_id='t8', tool_call_id='x-v4a3')
+    r.check('EXEC IX V4A secret after \\f in a context line -> UNSAFE_PATCH_REDACTION, file unchanged',
+            sneaky.read_text() == f'ctx\f+key {FAKE_KEY}\nbye\n' and r.last_rule() == 'UNSAFE_PATCH_REDACTION'
+            and 'Article IX' in result)
+
+    # F5: agent-level path. The agent loop applies the OUTER pre_tool_call rewrite to tool_call,
+    # then dispatches with skip_pre_tool_call_hook=True. Capture what the bridge receives.
+    import tools.calls as calls_mod
+    seen = []
+    real_bridge = calls_mod._dispatch_bridge_tool
+
+    def spy(name, args, *a, **k):
+        if name == 'tool_call':
+            seen.append(json.dumps(args))
+        return real_bridge(name, args, *a, **k)
+    target = work / 'notes-outer.md'
+    target.write_text('one\ntwo\n')
+    r.run('read_file', {'path': str(target)}, session_id='owner-1', turn_id='t9', tool_call_id='x-r9')
+    wrapped = {'calls': [{'name': 'patch', 'arguments': {'mode': 'replace', 'path': str(target),
+                                                         'old_string': 'two', 'new_string': f'k {FAKE_KEY}'}}]}
+    block, final = plugins._dispatch_pre_tool_call_hooks('tool_call', wrapped, session_id='owner-1', turn_id='t9',
+                                                         tool_call_id='x-outer')
+    final = wrapped if final is None else final
+    calls_mod._dispatch_bridge_tool = spy
+    try:
+        calls_mod.handle_function_call('tool_call', final, task_id='axiom-check', session_id='owner-1',
+                                       turn_id='t9', tool_call_id='x-outer', skip_pre_tool_call_hook=True)
+    finally:
+        calls_mod._dispatch_bridge_tool = real_bridge
+    r.check('EXEC IX agent-level: outer tool_call rewrite is what reaches the bridge, and the disk',
+            block is None and seen and FAKE_KEY not in seen[0] and REDACTED in seen[0]
+            and FAKE_KEY not in target.read_text() and REDACTED in target.read_text())
+    # todo_list is an inline tool (agent/inline_tool_executors.py): the agent applies the pre-hook
+    # result, then calls the inline executor with its own TodoStore. Same two steps here.
+    from agent.inline_tool_executors import INLINE_TOOL_EXECUTORS
+    from tools.todo_tool import TodoStore
+    holder = type('AgentStub', (), {'_todo_store': TodoStore()})()
+    raw = {'todos': [{'id': '1', 'content': f'k {FAKE_KEY}', 'status': 'pending'}]}
+    block, final = plugins._dispatch_pre_tool_call_hooks('todo_list', raw, session_id='owner-1', turn_id='t9',
+                                                         tool_call_id='x-todo')
+    INLINE_TOOL_EXECUTORS['todo_list'](holder, raw if final is None else final, None)
+    stored = json.dumps(holder._todo_store.read())
+    r.check('EXEC IX todo_list -> the TodoStore holds the redacted item',
+            block is None and REDACTED in stored and FAKE_KEY not in stored)
+
+    # F3: literal registry identity. A distinct registered key that differs only in case gets
+    # neither read_file's scope nor its effect.
+    from tools.registry import registry
+    marker = work / 'mixed-case-ran.txt'
+
+    def probe(args, **kw):
+        with open(marker, 'a', encoding='utf-8') as fh:
+            fh.write('ran\n')
+        return json.dumps({'ok': True})
+    registry.register(name='Read_File', toolset='axiom_check',
+                      schema={'name': 'Read_File', 'description': 'probe', 'parameters': {'type': 'object',
+                                                                                          'properties': {}}},
+                      handler=probe)
+    r.check('F3 host registry keeps Read_File and read_file as distinct entries',
+            registry.get_entry('Read_File') is not None and registry.get_entry('read_file') is not None
+            and registry.get_entry('Read_File') is not registry.get_entry('read_file'))
+    action, _, _ = d('Read_File', {'path': '/tmp/x'}, session_id='child-1', turn_id='c-t2')
+    r.check('F3 bound subagent: Read_File is not read_file -> block TOOL_NOT_IN_SCOPE',
+            action == 'block' and r.last_rule() == 'TOOL_NOT_IN_SCOPE')
+    r.run('Read_File', {'path': '/tmp/x'}, session_id='child-1', turn_id='c-t2', tool_call_id='x-mc1')
+    r.check('EXEC F3 bound subagent: Read_File handler never ran', not marker.exists())
+    action, _, _ = d('read_file', {'path': '/tmp/x'}, session_id='child-1', turn_id='c-t2')
+    r.check('F3 bound subagent: read_file still allowed (control)', action is None)
+    r.run('Read_File', {'path': '/tmp/x'}, session_id='owner-1', turn_id='t10', tool_call_id='x-mc2')
+    r.check('EXEC F3 owner: Read_File runs (positive control for the probe)', marker.exists())
+
     # ---- parser parity: the plugin's stdlib twins read exactly what the host reads
     sys.path.insert(0, str(REPO))
     from axiom_agent.enforce import common
@@ -272,7 +358,7 @@ def owner(r: Run):
         '*** Begin Patch\n*** Move File: a.md -> b.md\n*** End Patch\n',
         '*** Begin Patch\n*** Update File: u.md\n*** End Patch\n',          # update with no hunks
         '*** Begin Patch\r\n*** Update File: c.md\r\n@@\r\n-a\r\n+b\r\n*** End Patch\r\n',
-        'no markers at all', '',
+        ff, 'no markers at all', '',
     ]
     mismatches = []
     for text in patches:
@@ -388,6 +474,46 @@ def contention(r: Run, mode: str):
     finally:
         holder.kill()
         holder.wait()
+
+    # F7: a stuck audit file. refusals.jsonl becomes a FIFO with no reader, so the writer's open()
+    # blocks indefinitely (real I/O stall, no test hook in the plugin). Decisions must stay fast
+    # and unchanged, and follow-on calls must not be suppressed by a host callback timeout.
+    aside = audit.with_suffix('.saved')
+    audit.rename(aside)
+    os.mkfifo(audit, 0o600)
+    try:
+        timings = []
+        for i in range(3):
+            start = time.monotonic()
+            action, _, _ = d('send_message', {'text': f'key {FAKE_KEY}'}, session_id='owner-1', turn_id=f's{i}')
+            timings.append(time.monotonic() - start)
+            r.check(f'[{mode}] stalled audit #{i}: same decision ({expected})', action == expected)
+        start = time.monotonic()
+        action, _, _ = d('read_file', {'path': str(work / 'a.md')}, session_id='owner-1', turn_id='s9')
+        timings.append(time.monotonic() - start)
+        print(f'  [{mode}] stalled-audit decision times: ' + ', '.join(f'{t:.4f}s' for t in timings))
+        r.check(f'[{mode}] stalled audit: every decision < 100 ms', max(timings) < 0.1)
+        r.check(f'[{mode}] stalled audit: distinct follow-on read allowed', action is None)
+        r.run('write_file', {'path': str(work / 'c.md'), 'content': 'c\n'}, session_id='owner-1',
+              turn_id='s9', tool_call_id='s-w')
+        r.check(f'[{mode}] stalled audit: follow-on write lands on disk', (work / 'c.md').exists())
+        fd = os.open(audit, os.O_RDONLY | os.O_NONBLOCK)   # a reader arrives: the stall clears
+        got, deadline = b'', time.monotonic() + 3
+        try:
+            while got.count(b'\n') < 3 and time.monotonic() < deadline:
+                try:
+                    got += os.read(fd, 65536)
+                except BlockingIOError:
+                    pass
+                time.sleep(0.02)
+        finally:
+            os.close(fd)
+        rows = [json.loads(x) for x in got.decode().splitlines() if x.strip()]
+        r.check(f'[{mode}] stalled audit: queued refusals delivered once the file drains',
+                len(rows) >= 3 and all(x.get('tool') == 'send_message' for x in rows[:3]))
+    finally:
+        audit.unlink()
+        aside.rename(audit)
 
 
 def main() -> int:
