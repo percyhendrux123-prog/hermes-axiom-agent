@@ -50,8 +50,10 @@ def test_register_declares_only_context_hook_and_read_only_command(tmp_path, mon
     assert manifest['title'] == 'Axiom Agent'
     assert manifest['version'] == '0.1.0'
     assert manifest['provides_tools'] == []
-    assert manifest['provides_hooks'] == list(ctx.hooks) == ['pre_llm_call']
-    assert list(ctx.commands) == ['doctrine']
+    assert manifest['provides_hooks'] == list(ctx.hooks) == [
+        'pre_llm_call', 'pre_approval_request', 'post_approval_response']
+    assert list(ctx.commands) == ['doctrine', 'axiom']
+    assert manifest['config_schema']['audit_approvals']['default'] is True
     assert manifest['config_schema']['inject']['default'] is True
     assert manifest['config_schema']['form']['default'] == 'compact'
     assert set(ctx.hooks['pre_llm_call'](future_field=True)) == {'context'}

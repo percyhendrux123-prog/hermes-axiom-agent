@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Add a hash-chained audit log, `<HERMES_HOME>/axiom/audit_chain.jsonl`, fed by the
+  `pre_approval_request` and `post_approval_response` observer hooks and by bridge events.
+- Add `/axiom verify` and `/axiom export --format jsonl|csv|html [--verify]`.
+- Add a signed approval bridge: HMAC-SHA256 single-use tokens with a 15-minute TTL,
+  a 0600 key that is never printed, replay and expiry refusal, callback verification,
+  and an optional webhook POST of held actions to `AXIOM_APPROVAL_WEBHOOK_URL`.
+- New setting `audit_approvals` (default true).
+- The doctrine report remains read-only; the plugin still blocks nothing.
+
 ## 0.1.0
 
 - Ship the nine-article Axiom Doctrine, with compact or full per-turn context.

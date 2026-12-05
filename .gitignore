@@ -4,3 +4,4 @@ __pycache__/
 .venv*/
 .evidence/
 .DS_Store
+.coverage
