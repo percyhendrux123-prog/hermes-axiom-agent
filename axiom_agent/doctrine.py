@@ -67,7 +67,7 @@ ROLES = {
 # The named test that must ship with a gate before it may read TESTED (it passed at release).
 GATE_TEST = Path(__file__).resolve().parents[1] / 'tests' / 'test_doctrine_enforcers.py'
 REFUSALS_TAIL = 1 << 20
-FOOTER = 'LOADED=on, unproven; TESTED=gate+named test; ENFORCED=TESTED+live refusal.'
+FOOTER = 'LOADED=on, unproven; TESTED=gate+named test shipped; ENFORCED=TESTED+live refusal.'
 COMPACT_CAP = 1800
 FULL_CAP = 4000
 LEVELS = ('LOADED', 'TESTED', 'ENFORCED')
@@ -78,9 +78,10 @@ def short(name: str) -> str:
     return name.removeprefix('hermes-')
 
 
-def live_refusals(home) -> set[str]:
+def live_refusals(home) -> set[str] | None:
     """Articles with a real BLOCK or HOLD (enforce mode, not WOULD_*) in this plugin's own
-    refusal record. Reads the last 1 MiB only; any read problem proves nothing."""
+    refusal record. Reads the last 1 MiB only. No file = empty set; an unreadable file = None
+    (evidence unavailable). Either way nothing is proven."""
     try:
         path = Path(home) / 'axiom' / 'refusals.jsonl'
         with open(path, 'rb') as handle:
@@ -88,13 +89,15 @@ def live_refusals(home) -> set[str]:
             size = handle.tell()
             handle.seek(max(0, size - REFUSALS_TAIL))
             data = handle.read(REFUSALS_TAIL).decode('utf-8', 'replace')
-    except (OSError, TypeError, ValueError):
+    except FileNotFoundError:
         return set()
+    except (OSError, TypeError, ValueError):
+        return None
     found = set()
     for line in data.splitlines():
         try:
             row = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if (isinstance(row, dict) and row.get('plugin') == SELF and row.get('mode') == 'enforce'
                 and row.get('verdict') in ('BLOCK', 'HOLD') and isinstance(row.get('article'), str)):
@@ -103,7 +106,7 @@ def live_refusals(home) -> set[str]:
 
 
 def article_state(article: Article, active: set[str], builtin: str | None = None,
-                  refused: set[str] = frozenset(), tested: bool | None = None) -> str:
+                  refused: set[str] | None = frozenset(), tested: bool | None = None) -> str:
     """LOADED / TESTED / ENFORCED from evidence, never from a plugin being loaded (H73).
 
     LOADED: an enforcer is on, but it is not a gate, or the gate is only logging.
@@ -112,6 +115,7 @@ def article_state(article: Article, active: set[str], builtin: str | None = None
     ADVISED: nothing is on."""
     if tested is None:
         tested = GATE_TEST.is_file()
+    refused = refused or set()
     parts, level = [], -1
     for name in article.enforcers:
         if name == SELF:

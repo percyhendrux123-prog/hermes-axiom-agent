@@ -75,8 +75,10 @@ VI | Every refusal is recorded | tripwire | ADVISED
 VII | Work is handed off, not dropped | handydandy | ADVISED
 VIII | Messages follow the owner's rules | hermes-gatekeeper | ADVISED
 IX | Secrets stay secret | hermes-axiom-agent | LOADED (axiom-agent: log-only)
-LOADED=on, unproven; TESTED=gate+named test; ENFORCED=TESTED+live refusal.
-0 enforced, 0 tested, 3 loaded, 6 advised of 9; 0 of 9 enforced on this install
+LOADED=on, unproven; TESTED=gate+named test shipped; ENFORCED=TESTED+live refusal.
+0 enforced, 0 tested, 3 loaded, 6 advised of 9
+refusal log not read (gate not in enforce mode)
+0 of 9 enforced on this install
 ```
 
 For articles III to VIII the label is LOADED at most: it reports install state

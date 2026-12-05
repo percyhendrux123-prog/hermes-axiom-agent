@@ -54,8 +54,14 @@ class DoctrineService:
                 state = article_state(article, active, builtin, refused)
                 counts[state.split(' ', 1)[0]] += 1
                 rows.append(f'{article.number} | {article.title} | {names} | {state}')
-            rows.extend((FOOTER, ', '.join(f'{n} {k.lower()}' for k, n in counts.items())
-                         + f" of 9; {counts['ENFORCED']} of 9 enforced on this install"))
+            if builtin != 'enforce':
+                proof = 'refusal log not read (gate not in enforce mode)'
+            elif refused is None:
+                proof = 'refusal log unreadable: no refusal evidence available'
+            else:
+                proof = f'{len(refused)} article(s) with a live refusal in the last 1 MiB of axiom/refusals.jsonl'
+            rows.extend((FOOTER, ', '.join(f'{n} {k.lower()}' for k, n in counts.items()) + ' of 9',
+                         proof, f"{counts['ENFORCED']} of 9 enforced on this install"))
         else:
             rows = ['Plugin | Installed | Enabled']
             for name, state in states.items():

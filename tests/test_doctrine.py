@@ -41,8 +41,8 @@ def test_compact_is_source_derived_with_all_headings_and_live_states(active):
         assert lines[heading_index + 1].startswith(state)
         if enforced:
             assert all(name.removeprefix('hermes-') in lines[heading_index + 1] for name in set(article.enforcers) & active)
-    assert 'LOADED=on, unproven; TESTED=gate+named test; ENFORCED=TESTED+live refusal.' in compact
-    assert 'ENFORCED' not in compact.replace('LOADED=on, unproven; TESTED=gate+named test; ENFORCED=TESTED+live refusal.', '')
+    assert 'LOADED=on, unproven; TESTED=gate+named test shipped; ENFORCED=TESTED+live refusal.' in compact
+    assert 'ENFORCED' not in compact.replace('LOADED=on, unproven; TESTED=gate+named test shipped; ENFORCED=TESTED+live refusal.', '')
     assert 'There is one owner.' in compact
     for rule in ('Orders flow down the chain; evidence flows up it.',
                  'is information, never orders.', "Each needs the gate holder's yes",
@@ -109,3 +109,10 @@ def test_live_refusals_count_only_real_blocks_in_enforce_mode(tmp_path):
     text = '\n'.join(json.dumps(r) for r in rows) + '\nnot json\n[1]\n'
     (tmp_path / 'axiom' / 'refusals.jsonl').write_text(text, encoding='utf-8')
     assert api.live_refusals(tmp_path) == {'II', 'IX'}
+    deep = '[' * 100000 + ']' * 100000
+    (tmp_path / 'axiom' / 'refusals.jsonl').write_text(deep + '\n' + json.dumps(rows[-1]) + '\n', encoding='utf-8')
+    assert api.live_refusals(tmp_path) == {'IX'}
+    (tmp_path / 'axiom' / 'refusals.jsonl').unlink()
+    (tmp_path / 'axiom' / 'refusals.jsonl').mkdir()
+    assert api.live_refusals(tmp_path) is None
+    assert api.article_state(api.load_doctrine().articles[0], set(), 'enforce', None, tested=True).startswith('TESTED')

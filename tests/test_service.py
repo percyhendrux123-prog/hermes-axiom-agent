@@ -8,7 +8,7 @@ NAMES = ('standing', 'hermes-axioma', 'tripwire', 'handydandy', 'hermes-gatekeep
 SELF = 'hermes-axiom-agent'
 EXPECTED = ((SELF,), (SELF,), ('hermes-axioma', 'hermes-gatekeeper'), ('standing',),
             ('standing',), ('tripwire',), ('handydandy',), ('hermes-gatekeeper',), (SELF,))
-FOOTER_PHRASE = 'LOADED=on, unproven; TESTED=gate+named test; ENFORCED=TESTED+live refusal.'
+FOOTER_PHRASE = 'LOADED=on, unproven; TESTED=gate+named test shipped; ENFORCED=TESTED+live refusal.'
 
 
 def module():
