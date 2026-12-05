@@ -44,7 +44,10 @@ DEFAULTS = {
     'kanban_worker': {'allowed_tools': SCOPED_TOOLS, 'max_standing_level': 'L1', 'can_send_external': False,
                       'max_tool_calls': 25},
 }
-_KEYS = {'allowed_tools', 'max_standing_level', 'can_send_external', 'max_tool_calls'}
+_KEYS = {'allowed_tools', 'max_standing_level', 'can_send_external', 'max_tool_calls', 'allow_execution'}
+# Tools that run programs or control processes. A scope may list them (by name or by a pattern that
+# matches them, such as ``*``) only with an explicit ``"allow_execution": true`` (A877r3 F2).
+EXECUTION_TOOLS = ('terminal', 'execute_code', 'process_manage', 'process')
 _STORED_KEYS = {'layers', 'max_standing_level', 'can_send_external', 'max_tool_calls', 'label'}
 # Labels are built from fixed words and validated profile names only, never free text.
 LABEL_RX = re.compile(r'[a-z_]+(:[a-z0-9_.-]{1,64})?')       # fullmatch only
@@ -70,13 +73,21 @@ class ScopeManifest:
         """Validate an owner/config spec. Any unknown key or bad value raises ConfigError."""
         if not isinstance(spec, dict) or set(spec) - _KEYS:
             raise ConfigError(f'{label}: manifest must be an object with keys {sorted(_KEYS)}')
-        tools = spec.get('allowed_tools', ['*'])
+        # Omitted allow-list inherits the conservative scoped list, never ``*`` (A877r3 F2).
+        tools = spec.get('allowed_tools', SCOPED_TOOLS)
+        execution = spec.get('allow_execution', False)
         level = spec.get('max_standing_level', 'L1')
         external = spec.get('can_send_external', False)
         calls = spec.get('max_tool_calls', 25)
         if (not isinstance(tools, list) or not tools
                 or not all(isinstance(t, str) and t.strip() for t in tools)):
             raise ConfigError(f'{label}: allowed_tools must be a non-empty list of names/patterns')
+        if not isinstance(execution, bool):
+            raise ConfigError(f'{label}: allow_execution must be true or false')
+        wide = [t for t in tools if any(fnmatchcase(x, t.strip().lower()) for x in EXECUTION_TOOLS)]
+        if wide and not execution:
+            raise ConfigError(f'{label}: allowed_tools reaches command execution; set allow_execution: true '
+                              'to opt in')
         if level not in LEVELS:
             raise ConfigError(f'{label}: max_standing_level must be one of L0-L3')
         if not isinstance(external, bool):
@@ -93,8 +104,10 @@ class ScopeManifest:
                              min(self.max_tool_calls, child.max_tool_calls), label)
 
     def allows_tool(self, tool: str) -> bool:
-        base = tool_base(tool)
-        return all(any(fnmatchcase(tool, p) or fnmatchcase(base, p) for p in layer) for layer in self.layers)
+        # Exact registered identity only: a namespaced tool never inherits a built-in's permission
+        # through its last segment (A877r3 F3).
+        name = tool_base(tool)
+        return all(any(fnmatchcase(name, p) for p in layer) for layer in self.layers)
 
     @property
     def is_owner(self) -> bool:
@@ -170,7 +183,8 @@ def _writes_outside(tool: str, args: dict, roots: Roots) -> bool:
     targets = write_destinations(tool, args)
     if targets is None:
         return True
-    return any(not any(within(resolve_path(t, roots.task_id, roots.env), w) for w in roots.work) for t in targets)
+    return any(not any(within(resolve_path(t, roots.task_id, roots.env, entry), w) for w in roots.work)
+               for t, entry in targets)
 
 
 def check_call(manifest: ScopeManifest, tool: str, args: dict, calls_made: int, roots: Roots = Roots()) -> Verdict:

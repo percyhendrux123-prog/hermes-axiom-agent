@@ -12,7 +12,7 @@ import math
 from pathlib import Path
 import re
 
-from .common import ConfigError, patch_targets, read_capped, sha256
+from .common import ConfigError, norm_tool, patch_targets, read_capped, sha256
 
 SCAN_CAP = 2_000_000          # characters scanned per call; beyond this a call is not judged clean
 PROTECTED_CAP = 200           # owner patterns
@@ -311,12 +311,12 @@ HANDOFF_PATH_RX = re.compile(r'(?i)(handoff|journal|notes?|ledger|report|summary
                              r'\.md$|\.txt$|\.log$|\.jsonl$)')
 INTERNAL_RECORD_TOOLS = {'kanban_create', 'kanban_complete', 'kanban_block', 'kanban_comment',
                          'kanban_request_review', 'kanban_request_changes', 'memory', 'context_notes',
-                         'todo'}
+                         'todo', 'todo_list'}   # todo is the legacy spelling the host canonicalizes
 
 
 def is_internal_record(tool: str, args: dict) -> bool:
     """Log and handoff writes that get inline redaction instead of a block."""
-    base = tool.rsplit('__', 1)[-1]
+    base = norm_tool(tool)   # exact identity: a namespaced tool is not a built-in record writer
     if base in INTERNAL_RECORD_TOOLS:
         return True
     if base not in ('write_file', 'patch'):

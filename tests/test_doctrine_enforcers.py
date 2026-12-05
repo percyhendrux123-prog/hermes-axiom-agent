@@ -166,8 +166,10 @@ def test_internal_record_targets():
 # ----------------------------------------------------------------------------- tool classes
 def test_tool_classification():
     norm = common.norm_tool
-    assert norm('mcp__browser_exec') == 'browser_exec'
-    assert norm('connectors__gmail__send_email') == 'gmail__send_email'
+    # Exact identity (A877r3 F3): no prefix is stripped; legacy aliases map to the host's names.
+    assert norm('mcp__browser_exec') == 'mcp__browser_exec'
+    assert norm('connectors__gmail__send_email') == 'connectors__gmail__send_email'
+    assert norm(' TODO ') == 'todo_list' and norm('cronjob') == 'cronjob_manage' and norm('process') == 'process_manage'
     assert norm(None) == ''
     assert common.is_outbound('send_message')
     assert common.is_outbound(norm('mcp__pkfit_coachapp__reply_to_checkin'))
@@ -213,7 +215,7 @@ def test_tool_classification():
                                                       {'name': 'y', 'arguments': 'bad'}, 'junk']}) == [bad]
     assert common.inner_calls('tool_call', {'calls': [{'name': 'mcp__x__send_message', 'arguments': {'a': 1}},
                                                       {'name': 'y', 'arguments': '{"b": 2}'}]}) == [
-        ('x__send_message', {'a': 1}), ('y', {'b': 2})]
+        ('mcp__x__send_message', {'a': 1}), ('y', {'b': 2})]
     # Shapes the host accepts: legacy single call, calls as a JSON string or one object, empty arguments.
     assert common.inner_calls('tool_call', {'name': 'send_message', 'arguments': {'t': 1}}) == [
         ('send_message', {'t': 1})]
@@ -266,12 +268,13 @@ def test_manifest_validation_and_narrowing():
             ScopeManifest.from_spec(spec, 'x')
     parent = ScopeManifest.from_spec({'allowed_tools': ['read_*', 'kanban_*'], 'max_standing_level': 'L1',
                                       'can_send_external': False, 'max_tool_calls': 10}, 'parent')
-    greedy = ScopeManifest.from_spec({'allowed_tools': ['*'], 'max_standing_level': 'L3',
+    greedy = ScopeManifest.from_spec({'allowed_tools': ['*'], 'max_standing_level': 'L3', 'allow_execution': True,
                                       'can_send_external': True, 'max_tool_calls': 999}, 'greedy')
     child = parent.narrow(greedy, 'child')
     assert child.max_standing_level == 1 and not child.can_send_external and child.max_tool_calls == 10
     assert child.allows_tool('read_file') and not child.allows_tool('terminal')
-    assert child.allows_tool('x__read_thing') and not child.allows_tool('x__write_thing')
+    # A namespaced tool never inherits a built-in pattern through its last segment (A877r3 F3).
+    assert not child.allows_tool('x__read_thing') and not child.allows_tool('mcp__srv__read_file')
     assert ScopeManifest.from_json(child.to_json()) == child
     for bad in [{}, {'layers': 1}, dict(child.to_json(), label='owner'), dict(child.to_json(), layers=[[]]),
                 dict(child.to_json(), max_tool_calls=-2), dict(child.to_json(), can_send_external='no')]:
@@ -551,7 +554,7 @@ def test_grandchild_is_never_broader_than_its_parent(home):
     (home / 'axiom').mkdir(parents=True)
     (home / 'axiom' / 'scopes.json').write_text(json.dumps({
         'subagent': {'allowed_tools': ['*'], 'max_standing_level': 'L3', 'can_send_external': True,
-                     'max_tool_calls': 500},
+                     'max_tool_calls': 500, 'allow_execution': True},
         'kanban_worker': {'allowed_tools': ['read_file', 'delegate_task', 'web', 'send_message'],
                           'max_standing_level': 'L1', 'can_send_external': False, 'max_tool_calls': 50}}))
     enforcer = make(home, env={'HERMES_KANBAN_TASK': 't_feed01'})

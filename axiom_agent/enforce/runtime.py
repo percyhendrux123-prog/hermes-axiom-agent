@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import threading
 import time
 
@@ -70,7 +71,12 @@ class Enforcer:
     def _record(self, state, name: str, **fields) -> None:
         fields.setdefault('ts', now_utc())
         fields.setdefault('plugin', PLUGIN)
-        append_jsonl(state / name, fields)
+        try:
+            append_jsonl(state / name, fields)
+        except Exception:
+            # Telemetry is off the decision path (A877r3 F7): a failed append never changes the
+            # disposition. The miss is visible as a gap in the record and on stderr.
+            print(f'axiom-agent: audit append to {name} failed', file=sys.stderr)
 
     def _safe_record(self, name: str, **fields) -> None:
         try:
@@ -197,8 +203,11 @@ class Enforcer:
             if self._expired(bound_at):
                 return unbound('expired')
             return child_key, manifest, f'worker:subagent:{short_id(sid)}'
+        ambient = self.env.get('HERMES_KANBAN_TASK')
         if hit and hit[0] == 'task':
             _, task, delegated, bound_at = hit
+            if ambient and task != ambient:
+                return unbound('kanban')         # same check as a fresh lookup (A877r3 F1)
         else:
             if sid and not hit:
                 child = self._bound_child(shared, sid)
@@ -211,7 +220,6 @@ class Enforcer:
             if kind == 'subagent':
                 return unbound('subagent')       # a known child with no binding: never the worker's scope
             task = self._board_task(sid)
-            ambient = self.env.get('HERMES_KANBAN_TASK')
             if ambient and task != ambient:
                 return unbound('kanban')         # the process says one card, the board says another
             if not task:

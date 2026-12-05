@@ -105,18 +105,23 @@ def _flock_bounded(fd: int, name: str, wait: float) -> None:
             time.sleep(0.005)
 
 
-def append_jsonl(path: Path, record: dict, wait: float = LOCK_WAIT) -> None:
-    """Append one record under a bounded lock (``wait`` seconds, within the callback budget)."""
-    line = json.dumps(record, ensure_ascii=False, sort_keys=True) + '\n'
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'a', encoding='utf-8') as handle:
-        os.fchmod(handle.fileno(), 0o600)
-        _flock_bounded(handle.fileno(), Path(path).name, wait)
-        try:
-            handle.write(line)
-            handle.flush()
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+AUDIT_LINE_CAP = 16 * 1024
+
+
+def append_jsonl(path: Path, record: dict) -> None:
+    """Append one record with a single ``O_APPEND`` write and no lock (A877r3 F7): telemetry never
+    waits on another writer, so a held or slow audit file cannot change a gate decision. One
+    ``write`` of a capped line is positioned atomically at end of file by the kernel."""
+    line = (json.dumps(record, ensure_ascii=False, sort_keys=True) + '\n').encode('utf-8', 'surrogatepass')
+    if len(line) > AUDIT_LINE_CAP:
+        line = (json.dumps({k: record[k] for k in ('ts', 'plugin', 'article', 'verdict', 'rule', 'tool')
+                            if k in record} | {'truncated': True}, sort_keys=True) + '\n').encode()
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, line)
+    finally:
+        os.close(fd)
 
 
 def read_capped(path: Path, cap: int = CONFIG_CAP) -> str | None:
@@ -194,14 +199,16 @@ READ, WRITE, EXTERNAL, MONEY = 'read', 'write', 'external', 'money'
 LEVEL = {READ: 0, WRITE: 1, EXTERNAL: 2, MONEY: 3}
 
 
+# Legacy names Hermes rewrites before dispatch (tools/calls.py _LEGACY_TOOL_ALIASES).
+LEGACY_ALIASES = {'todo': 'todo_list', 'cronjob': 'cronjob_manage', 'process': 'process_manage'}
+
+
 def norm_tool(name) -> str:
-    """Lower-case tool name without MCP/connector prefixes: ``mcp__browser_exec`` -> ``browser_exec``,
-    ``connectors__gmail__send_email`` -> ``gmail__send_email``."""
+    """The exact registered tool name, lower-cased, with Hermes's legacy aliases applied. No prefix
+    is stripped (A877r3 F3): ``mcp__srv__read_file`` stays a namespaced external tool and never
+    inherits ``read_file``'s identity."""
     text = str(name or '').strip().lower()
-    for prefix in ('mcp__', 'connectors__'):
-        if text.startswith(prefix):
-            text = text[len(prefix):]
-    return text
+    return LEGACY_ALIASES.get(text, text)
 
 
 def _parts(name: str) -> set[str]:
@@ -264,8 +271,15 @@ INBOUND_WORDS = {'ingest', 'receive', 'received', 'inbound', 'incoming', 'read',
 
 
 def tool_base(tool: str) -> str:
-    """The last ``__`` segment: ``pkfit_coachapp__send_message`` -> ``send_message``."""
-    return tool.rsplit('__', 1)[-1]
+    """Identity used to match built-ins and scope patterns: the exact canonical name. A namespaced
+    tool (``mcp__srv__send``) matches no built-in, so its effect comes from its words and, failing
+    that, EXTERNAL."""
+    return norm_tool(tool)
+
+
+def tool_words(tool: str) -> str:
+    """The last ``__`` segment, used only for word heuristics (outbound, money, inbound)."""
+    return norm_tool(tool).rsplit('__', 1)[-1]
 
 
 def is_browserish(tool: str) -> bool:
@@ -277,7 +291,7 @@ def is_outbound(tool: str) -> bool:
     base = tool_base(tool)
     if base in READ_ONLY_TOOLS:
         return False
-    return bool(_parts(base) & OUTBOUND_VERBS) or base == 'text_to_speech_send'
+    return bool(_parts(tool_words(tool)) & OUTBOUND_VERBS) or base == 'text_to_speech_send'
 
 
 def command_text(tool: str, args: dict) -> str:
@@ -334,7 +348,7 @@ def _action_effect(base: str, args: dict) -> str | None:
 def effect(tool: str, args: dict) -> str:
     """READ / WRITE / EXTERNAL / MONEY for one call (see the contract above)."""
     base = tool_base(tool)
-    parts = _parts(base)
+    parts = _parts(tool_words(tool))
     if parts & MONEY_WORDS:
         return MONEY
     if base == WRAPPER:
@@ -389,7 +403,7 @@ def untrusted_source(tool: str, args: dict) -> str | None:
         return 'terminal_fetch' if TERMINAL_UNTRUSTED_RX.search(command_text(tool, args)) else None
     if base == 'execute_code':
         return 'code_fetch' if CODE_UNTRUSTED_RX.search(command_text(tool, args)) else None
-    if is_outbound(tool) and not is_browserish(tool) and not (_parts(base) & INBOUND_WORDS):
+    if is_outbound(tool) and not is_browserish(tool) and not (_parts(tool_words(tool)) & INBOUND_WORDS):
         return None
     match = UNTRUSTED_RX.search(tool)
     if not match:
@@ -431,7 +445,7 @@ def _stdlib_entries(args: dict):
         raw = [{'name': args.get('name'), 'arguments': args.get('arguments')}]
     if isinstance(raw, str):
         try:
-            raw = json.loads(raw)
+            raw = json.loads(raw, strict=False)   # accept at least what the host accepts
         except ValueError:
             return [], 'calls not JSON'
     if isinstance(raw, dict):
@@ -450,7 +464,7 @@ def _stdlib_entries(args: dict):
             value = {}
         elif isinstance(value, str):
             try:
-                value = json.loads(value)
+                value = json.loads(value, strict=False)
             except ValueError:
                 return [], 'arguments not JSON'
         if not isinstance(value, dict):
@@ -490,22 +504,31 @@ def inner_calls(tool: str, args: dict) -> list[tuple[str, dict]]:
 CONTROL_PLANE_RX = re.compile(r'(/axiom/|/axiom$|hermes-axiom-agent|scopes\.json|protected_patterns|'
                               r'standing\.json|refusals\.jsonl|\.hermes/config\.ya?ml|/config\.ya?ml|'
                               r'\.hermes/plugins|kanban\.db|state\.db)')
-PATH_KEYS = ('path', 'file_path', 'target', 'destination', 'dest', 'src', 'source', 'workdir', 'cwd')
-WRITE_TOOLS = {'write_file', 'patch'}
 
 
-def resolve_path(path: str, task_id: str = '', env=None) -> str:
-    """Absolute real path a file tool would act on. Inside Hermes this is the host's own task-cwd
-    resolution (``_resolve_path_for_task``); elsewhere ``~`` expansion against TERMINAL_CWD or the
-    process cwd. Symlinks are resolved either way."""
+def resolve_path(path: str, task_id: str = '', env=None, entry: bool = False) -> str:
+    """Absolute path a file tool would act on. Inside Hermes this is the host's own task-cwd
+    resolution (``_resolve_path_for_task``, or ``_resolve_entry_for_task`` when ``entry``); elsewhere
+    ``~`` expansion against TERMINAL_CWD or the process cwd. Symlinks are resolved, except that an
+    ``entry`` (the directory entry a delete or move acts on) keeps a symlink in its last component,
+    exactly as the host does."""
     env = os.environ if env is None else env
     try:
-        from tools.file_tools_write_guards import _resolve_path_for_task   # host module
-        return os.path.realpath(str(_resolve_path_for_task(path, task_id or 'default')))
+        from terminal_backends.workspace_paths import _resolve_entry_for_task, _resolve_path_for_task  # host
+        resolved = (_resolve_entry_for_task if entry else _resolve_path_for_task)(path, task_id or 'default')
+        text = str(resolved)
+        if not entry:
+            return os.path.realpath(text)
+        parent, name = os.path.split(text)
+        return os.path.join(os.path.realpath(parent or '.'), name)
     except Exception:
         pass
     base = env.get('TERMINAL_CWD') or os.getcwd()
-    return os.path.realpath(os.path.join(base, os.path.expanduser(path)))
+    full = os.path.join(base, os.path.expanduser(path))
+    parent, name = os.path.split(os.path.normpath(full))
+    if entry and name not in ('', '.', '..'):
+        return os.path.join(os.path.realpath(parent), name)
+    return os.path.realpath(full)
 
 
 def within(path: str, root: str) -> bool:
@@ -513,40 +536,123 @@ def within(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
-def write_destinations(tool: str, args: dict) -> list[str] | None:
-    """Raw destinations of a write_file / patch call; None when they cannot be read (a patch with
-    no readable target)."""
+# Twins of the host's V4A grammar: tools/patch_parser.py (operations) and tools/file_tools.py
+# (_V4A_SINGLE_HEADER_RE / _V4A_MOVE_HEADER_RE, the write precheck). The gate takes the UNION of
+# both readings so no operation the host can apply escapes the check (A877r3 F2).
+_BEGIN_RX = re.compile(r'^\*\*\*\s*Begin\s+Patch\s*$')
+_END_RX = re.compile(r'^\*\*\*\s*End\s+Patch\s*$')
+_OP_RX = [('update', re.compile(r'\*\*\*\s*Update\s+File:\s*(.+)')),
+          ('add', re.compile(r'\*\*\*\s*Add\s+File:\s*(.+)')),
+          ('delete', re.compile(r'\*\*\*\s*Delete\s+File:\s*(.+)')),
+          ('move', re.compile(r'\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+)'))]
+_SINGLE_HEADER_RX = re.compile(r'^(\*\*\*\s*(Update|Add|Delete)\s+File:\s*)(.+)$', re.M)
+_MOVE_HEADER_RX = re.compile(r'^(\*\*\*\s*Move\s+File:\s*)(.+?)\s*->\s*(.+)$', re.M)
+
+
+def _parser_ops(text: str):
+    """[(kind, path, new_path)] as the host parser reads them; None on a parse error."""
+    try:
+        from tools.patch_parser import parse_v4a_patch   # host module, not a dependency
+    except Exception:
+        parse_v4a_patch = None
+    if parse_v4a_patch is not None:
+        ops, err = parse_v4a_patch(text)
+        if err:
+            return None
+        return [(op.operation.value, op.file_path, op.new_path) for op in ops]
+    return stdlib_patch_ops(text)
+
+
+def stdlib_patch_ops(text: str):
+    """The stdlib twin of ``parse_v4a_patch`` (same markers, same parse errors)."""
+    lines = [ln.removesuffix('\r') for ln in text.split('\n')]
+    start, end = -1, len(lines)
+    for index, line in enumerate(lines):
+        if _BEGIN_RX.match(line):
+            start = index
+        elif _END_RX.match(line):
+            end = index
+            break
+    ops, hunk_lines = [], []
+    for line in lines[start + 1:end]:
+        found = next(((kind, m) for kind, rx in _OP_RX if (m := rx.match(line))), None)
+        if found:
+            kind, match = found
+            ops.append((kind, match.group(1).strip(), match.group(2).strip() if kind == 'move' else None))
+            hunk_lines.append(0)
+        elif ops and line and not line.startswith('@@') and line[0] != '\\' and ops[-1][0] in ('update', 'add'):
+            hunk_lines[-1] += 1
+    if any(not path or (kind == 'move' and not new) or (kind == 'update' and not hunk_lines[i])
+           for i, (kind, path, new) in enumerate(ops)):
+        return None
+    return ops
+
+
+def patch_operations(text: str) -> list[tuple[str, bool]] | None:
+    """Every ``(path, is_entry)`` a V4A patch can act on, as the host would. ``is_entry`` marks a
+    delete or either end of a move (the directory entry, not the file a symlink points to). Update
+    and Add appear as content writes. None when the host parser would reject the patch."""
+    ops = _parser_ops(text or '')
+    if ops is None:
+        return None
+    out = []
+    for kind, path, new in ops:
+        if kind == 'move':
+            out += [(path, True), (new, True)]
+        else:
+            out.append((path, kind == 'delete'))
+    for match in _SINGLE_HEADER_RX.finditer(text or ''):
+        out.append((match.group(3).strip(), match.group(2) == 'Delete'))
+    for match in _MOVE_HEADER_RX.finditer(text or ''):
+        out += [(match.group(2).strip(), True), (match.group(3).strip(), True)]
+    return list(dict.fromkeys(out))
+
+
+def patch_targets(text: str) -> list[str]:
+    """Every path a multi-file (V4A) patch names, in either reading (empty when unparseable)."""
+    return list(dict.fromkeys(path for path, _ in (patch_operations(text) or [])))
+
+
+PATH_KEYS = ('path', 'file_path', 'target', 'destination', 'dest', 'src', 'source', 'workdir', 'cwd')
+WRITE_TOOLS = {'write_file', 'patch'}
+
+
+def write_destinations(tool: str, args: dict) -> list[tuple[str, bool]] | None:
+    """``(path, is_entry)`` for every destination of a write_file / patch call; None when they
+    cannot all be read (a patch string the host parser rejects, or a patch with no target)."""
     base = tool_base(tool)
     if base not in WRITE_TOOLS:
         return []
-    out = [args['path']] if isinstance(args.get('path'), str) and args['path'] else []
-    if base == 'patch':
-        out += patch_targets(args.get('patch') if isinstance(args.get('patch'), str) else '')
+    out = [(args['path'], False)] if isinstance(args.get('path'), str) and args['path'] else []
+    if base == 'patch' and args.get('patch') is not None:
+        if not isinstance(args['patch'], str):
+            return None
+        ops = patch_operations(args['patch'])
+        if ops is None:
+            return None
+        out += ops
     return out or None
 
 
 def touches_control_plane(tool: str, args: dict, control_roots=(), task_id: str = '', env=None) -> bool:
     """A non-read call that names the governance state, its config or this plugin. Direct path
-    arguments and patch targets are resolved the way dispatch resolves them (relative paths,
-    ``~``, symlinks) and compared with ``control_roots``; commands are string-checked. This is not
-    process isolation: a program the call runs can still reach the files by other means, which
-    is why scoped defaults allow no command execution and confinement is reported ADVISED."""
+    arguments and patch operations are resolved the way dispatch resolves them (relative paths,
+    ``~``, symlinks, entry vs content) and compared with ``control_roots``; commands are
+    string-checked. This is not process isolation: a program the call runs can still reach the
+    files by other means, which is why scoped defaults allow no command execution and confinement
+    is reported ADVISED."""
     if effect(tool, args) == READ:
         return False
     texts = [command_text(tool, args)]
-    paths = [args[k] for k in PATH_KEYS if isinstance(args.get(k), str) and args[k]]
+    paths = [(args[k], False) for k in PATH_KEYS if isinstance(args.get(k), str) and args[k]]
     if tool_base(tool) == 'patch':
-        paths += patch_targets(args.get('patch') if isinstance(args.get('patch'), str) else '')
-    texts += paths
+        ops = patch_operations(args.get('patch') if isinstance(args.get('patch'), str) else '')
+        if ops is None:
+            return True     # unverifiable patch: treat as touching policy state (fail closed)
+        paths += ops
+    texts += [p for p, _ in paths]
     if any(CONTROL_PLANE_RX.search(os.path.expanduser(t)) for t in texts if t):
         return True
-    resolved = [resolve_path(p, task_id, env) for p in paths]
+    resolved = [resolve_path(p, task_id, env, entry) for p, entry in paths]
+    resolved += [resolve_path(p, task_id, env) for p, entry in paths if entry]   # and what it points at
     return any(within(r, root) or within(root, r) for r in resolved for root in control_roots)
-
-
-PATCH_TARGET_RX = re.compile(r'^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$', re.M)
-
-
-def patch_targets(text: str) -> list[str]:
-    """Every file a multi-file (V4A) patch touches."""
-    return [(a or b).strip() for a, b in PATCH_TARGET_RX.findall(text or '')]
