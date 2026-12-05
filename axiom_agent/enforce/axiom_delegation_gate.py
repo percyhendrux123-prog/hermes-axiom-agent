@@ -25,22 +25,30 @@ import json
 from pathlib import Path
 import re
 
-from .common import ConfigError, is_external, read_capped, tool_base, tool_level, touches_control_plane
+from .common import (READ_ONLY_TOOLS, ConfigError, is_external, read_capped, resolve_path, tool_base, tool_level,
+                     touches_control_plane, within, write_destinations)
 
 LEVELS = {'L0': 0, 'L1': 1, 'L2': 2, 'L3': 3}
 UNLIMITED = 10 ** 9
-TASK_ID_RX = re.compile(r'^t_[0-9a-f]{6,40}$')
+TASK_ID_RX = re.compile(r't_[0-9a-f]{6,40}')     # always used with fullmatch
+# Scoped defaults allow no command or code execution and no process control (A877r2 F2): until
+# there is real isolation, a scoped session may not run programs that could reach policy state.
+# Writes are limited to write_file / patch inside the work roots (see check_call). An owner can
+# still widen a scope in scopes.json; that choice is the owner's and is reported ADVISED.
+SCOPED_TOOLS = sorted(READ_ONLY_TOOLS | {
+    'write_file', 'patch', 'todo', 'todo_list', 'tool_call', 'delegate_task', 'kanban_create',
+    'kanban_comment', 'kanban_complete', 'kanban_block', 'kanban_request_review'})
 DEFAULTS = {
-    'subagent': {'allowed_tools': ['*'], 'max_standing_level': 'L1', 'can_send_external': False,
+    'subagent': {'allowed_tools': SCOPED_TOOLS, 'max_standing_level': 'L1', 'can_send_external': False,
                  'max_tool_calls': 25},
-    'kanban_worker': {'allowed_tools': ['*'], 'max_standing_level': 'L1', 'can_send_external': False,
+    'kanban_worker': {'allowed_tools': SCOPED_TOOLS, 'max_standing_level': 'L1', 'can_send_external': False,
                       'max_tool_calls': 25},
 }
 _KEYS = {'allowed_tools', 'max_standing_level', 'can_send_external', 'max_tool_calls'}
 _STORED_KEYS = {'layers', 'max_standing_level', 'can_send_external', 'max_tool_calls', 'label'}
 # Labels are built from fixed words and validated profile names only, never free text.
-LABEL_RX = re.compile(r'^[a-z_]+(:[a-z0-9_.-]{1,64})?$')
-PROFILE_RX = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,63}$')
+LABEL_RX = re.compile(r'[a-z_]+(:[a-z0-9_.-]{1,64})?')       # fullmatch only
+PROFILE_RX = re.compile(r'[a-z0-9][a-z0-9_.-]{0,63}')         # fullmatch only
 
 
 @dataclass(frozen=True)
@@ -110,7 +118,7 @@ class ScopeManifest:
                 or not all(isinstance(p, str) and p and p == p.strip().lower() for layer in layers for p in layer)
                 or level not in LEVELS or not isinstance(external, bool) or not isinstance(calls, int)
                 or isinstance(calls, bool) or calls < 0 or not isinstance(label, str)
-                or not LABEL_RX.match(label) or label == 'owner'):
+                or not LABEL_RX.fullmatch(label) or label == 'owner'):
             raise ConfigError('stored manifest is malformed')
         return cls(tuple(tuple(layer) for layer in layers), LEVELS[level], external, calls, label)
 
@@ -129,7 +137,7 @@ def load_scopes(path: Path) -> dict[str, ScopeManifest]:
     if not isinstance(profiles, dict):
         raise ConfigError('scopes.json profiles must be an object')
     for index, (name, spec) in enumerate(profiles.items()):
-        if not isinstance(name, str) or not PROFILE_RX.match(name):
+        if not isinstance(name, str) or not PROFILE_RX.fullmatch(name):
             raise ConfigError(f'scopes.json profile #{index + 1} has an invalid name')
         scopes[f'profile:{name}'] = ScopeManifest.from_spec(spec, f'profile #{index + 1}')
     return scopes
@@ -149,7 +157,23 @@ class Verdict:
     reason: str = ''
 
 
-def check_call(manifest: ScopeManifest, tool: str, args: dict, calls_made: int) -> Verdict:
+@dataclass(frozen=True)
+class Roots:
+    """Where a scoped session may write (``work``) and what it may never touch (``control``)."""
+    work: tuple[str, ...] = ()
+    control: tuple[str, ...] = ()
+    task_id: str = ''
+    env: dict | None = None
+
+
+def _writes_outside(tool: str, args: dict, roots: Roots) -> bool:
+    targets = write_destinations(tool, args)
+    if targets is None:
+        return True
+    return any(not any(within(resolve_path(t, roots.task_id, roots.env), w) for w in roots.work) for t in targets)
+
+
+def check_call(manifest: ScopeManifest, tool: str, args: dict, calls_made: int, roots: Roots = Roots()) -> Verdict:
     """Judge one call against a scope. ``calls_made`` counts earlier calls in that scope."""
     if manifest.is_owner:
         return Verdict(True)
@@ -158,8 +182,11 @@ def check_call(manifest: ScopeManifest, tool: str, args: dict, calls_made: int) 
                        f'scope {manifest.label} allows {manifest.max_tool_calls} tool calls')
     if not manifest.allows_tool(tool):
         return Verdict(False, 'TOOL_NOT_IN_SCOPE', f'{tool} is outside scope {manifest.label}')
-    if touches_control_plane(tool, args):
+    if touches_control_plane(tool, args, roots.control, roots.task_id, roots.env):
         return Verdict(False, 'CONTROL_PLANE', 'scoped sessions may not change governance state, config or plugins')
+    if _writes_outside(tool, args, roots):
+        return Verdict(False, 'WRITE_OUTSIDE_WORK_ROOT',
+                       f'{tool} writes outside the work folders of scope {manifest.label}')
     if is_external(tool, args) and not manifest.can_send_external:
         return Verdict(False, 'EXTERNAL_SEND_NOT_ALLOWED',
                        f'{tool} can reach outside this machine; scope {manifest.label} cannot')
@@ -190,7 +217,7 @@ def check_delegation(parent: ScopeManifest, tool: str, args: dict) -> Verdict:
 
 
 def manifest_path(state: Path, task_id: str) -> Path | None:
-    return state / 'manifests' / f'{task_id}.json' if TASK_ID_RX.match(task_id or '') else None
+    return state / 'manifests' / f'{task_id}.json' if TASK_ID_RX.fullmatch(task_id or '') else None
 
 
 def load_worker_manifest(state: Path, task_id: str, scopes: dict, delegated: bool) -> ScopeManifest:
@@ -210,7 +237,7 @@ def load_worker_manifest(state: Path, task_id: str, scopes: dict, delegated: boo
 
 
 def child_manifest_for_card(parent: ScopeManifest, scopes: dict, assignee) -> ScopeManifest:
-    named = isinstance(assignee, str) and PROFILE_RX.match(assignee) and f'profile:{assignee}' in scopes
+    named = isinstance(assignee, str) and PROFILE_RX.fullmatch(assignee) and f'profile:{assignee}' in scopes
     base = scopes[f'profile:{assignee}'] if named else scopes['kanban_worker']
     label = f'kanban:{assignee}' if named else 'kanban:default'
     if parent.is_owner:

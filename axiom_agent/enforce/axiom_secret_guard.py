@@ -86,12 +86,28 @@ def entropy(text: str) -> float:
 
 
 GIT_OBJECT_RX = re.compile(r'[0-9a-f]{40}')
+# An explicit credential word next to the value always wins over the git-id exception.
+EXPLICIT_CREDENTIAL_RX = re.compile(r'(?i)(api[_-]?key|secret|token|passw(?:or)?d|credential|private[_-]?key|'
+                                    r'auth[_-]?(?:key|code|token)|access[_-]?key|client[_-]?secret)')
+# Words that place a 40-hex value in git context: a commit message prefix or a git object field.
+GIT_CONTEXT_RX = re.compile(r'(?i)\b(commit|sha1?|rev(?:ision)?|tree|blob|merge|revert|changelog|cherry-pick|'
+                            r'fix|feat|chore|refactor|docs|test|parent|head)\b')
+GIT_FIELD_RX = re.compile(r'(?i)^(sha1?|commit(_?(id|sha|hash))?|rev(ision)?|head(_?sha)?|parent(_?sha)?|'
+                          r'oid|tree|blob|object(_?id)?|git_?(sha|commit|rev))$')
+
+
+def _git_object(value: str, before: str, field: str) -> bool:
+    """A lowercase 40-hex value in verified git context (field name or nearby git word), with no
+    explicit credential word: a commit, tree or blob id, not a secret."""
+    if not GIT_OBJECT_RX.fullmatch(value) or EXPLICIT_CREDENTIAL_RX.search(before) \
+            or EXPLICIT_CREDENTIAL_RX.search(field):
+        return False
+    return bool(GIT_FIELD_RX.match(field) or GIT_CONTEXT_RX.search(before))
 
 
 def _entropy_ok(value: str, before: str = '', field: str = '') -> bool:
-    # A 40-hex lowercase value is a git object id (commit, tree, blob), not a credential shape.
     return (entropy(value) >= 3.5 and not value.isdigit() and not re.fullmatch(r'[a-z_]+|[A-Z_]+', value)
-            and not GIT_OBJECT_RX.fullmatch(value))
+            and not _git_object(value, before, field))
 
 
 def _aba_check(value: str, before: str = '', field: str = '') -> bool:
@@ -177,6 +193,34 @@ def redact_text(text: str, findings: list[Finding]) -> str:
 
 class ScanLimit(Exception):
     """Arguments too large or too deep to judge clean."""
+
+
+class UnsafeRedaction(Exception):
+    """A finding sits where rewriting it would change what a patch matches."""
+
+
+def redact_v4a(text: str, protected=()):
+    """(redacted patch, findings) for a V4A multi-file patch. Only added lines (``+``, not in a
+    header) are rewritten, so context and removed lines still match the file. A finding in any
+    other line, or one spanning lines, raises UnsafeRedaction (the caller blocks)."""
+    if len(text) > SCAN_CAP:
+        raise ScanLimit('size')
+    findings = scan(text, protected, 'patch')
+    if not findings:
+        return text, []
+    starts, offset = [], 0
+    for line in text.splitlines(keepends=True):
+        starts.append(offset)
+        offset += len(line)
+    for finding in findings:
+        index = max(i for i, s in enumerate(starts) if s <= finding.start)
+        line_start = starts[index]
+        line_end = starts[index + 1] if index + 1 < len(starts) else len(text)
+        line = text[line_start:line_end]
+        if (finding.end > line_start + len(line.rstrip('\r\n')) or not line.startswith('+')
+                or line.startswith('+++') or finding.start == line_start):
+            raise UnsafeRedaction(finding.rule)
+    return redact_text(text, findings), findings
 
 
 def _leaf_text(value):

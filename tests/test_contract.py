@@ -69,7 +69,10 @@ def test_enforcers_are_stdlib_only_and_never_reach_the_network_or_a_shell():
             if isinstance(node, ast.Import):
                 assert all(name.name in allowed for name in node.names), path.name
             elif isinstance(node, ast.ImportFrom) and node.level == 0:
-                assert node.module in allowed, (path.name, node.module)
+                # Hermes's own wrapper parser / path resolver, imported lazily inside try; absent
+                # outside Hermes, where the stdlib twin is used.
+                assert node.module in allowed | {'tools.deferral', 'tools.file_tools_write_guards'}, \
+                    (path.name, node.module)
             elif isinstance(node, ast.Call):
                 name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, 'id', '')
                 assert name not in {'system', 'popen', 'eval', 'exec', 'urlopen', 'register_tool'}, path.name

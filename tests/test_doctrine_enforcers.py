@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from axiom_agent.enforce import common
-from axiom_agent.enforce.axiom_delegation_gate import (DEFAULTS, ScopeManifest, check_call, check_delegation,
+from axiom_agent.enforce.axiom_delegation_gate import (DEFAULTS, Roots, ScopeManifest, check_call, check_delegation,
                                                        child_manifest_for_card, load_scopes,
                                                        load_worker_manifest, manifest_path, UNBOUND)
 from axiom_agent.enforce.axiom_secret_guard import (ScanLimit, entropy, is_internal_record, load_protected,
@@ -208,11 +208,21 @@ def test_tool_classification():
     assert not common.is_network_egress('terminal', {'command': 'ls'})
     assert common.command_text('read_file', {}) == ''
     bad = (common.MALFORMED_WRAPPER, {})
+    # The host parser rejects a whole batch when one entry is bad; so does the gate.
     assert common.inner_calls('tool_call', {'calls': [{'name': 'mcp__x__send_message', 'arguments': {'a': 1}},
-                                                      {'name': 'y', 'arguments': 'bad'}, 'junk']}) == [
-        ('x__send_message', {'a': 1}), bad, bad]
-    assert common.inner_calls('tool_call', {'calls': 'bad'}) == [bad]
-    assert common.inner_calls('tool_call', {'calls': []}) == [bad]
+                                                      {'name': 'y', 'arguments': 'bad'}, 'junk']}) == [bad]
+    assert common.inner_calls('tool_call', {'calls': [{'name': 'mcp__x__send_message', 'arguments': {'a': 1}},
+                                                      {'name': 'y', 'arguments': '{"b": 2}'}]}) == [
+        ('x__send_message', {'a': 1}), ('y', {'b': 2})]
+    # Shapes the host accepts: legacy single call, calls as a JSON string or one object, empty arguments.
+    assert common.inner_calls('tool_call', {'name': 'send_message', 'arguments': {'t': 1}}) == [
+        ('send_message', {'t': 1})]
+    assert common.inner_calls('tool_call', {'calls': '[{"name": "send_message"}]'}) == [('send_message', {})]
+    assert common.inner_calls('tool_call', {'calls': {'name': 'a', 'arguments': ''}}) == [('a', {})]
+    for broken in ({'calls': 'bad'}, {'calls': []}, {}, {'calls': [{'name': 'tool_call'}]},
+                   {'calls': [{'name': 'a', 'arguments': '[1]'}]}, {'calls': [{'name': 'a', 'arguments': 'x{'}]},
+                   {'calls': 7}, {'calls': [{'arguments': {}}]}):
+        assert common.inner_calls('tool_call', broken) == [bad], broken
     assert common.is_external(common.MALFORMED_WRAPPER, {})                # unknown: judged EXTERNAL
     assert common.inner_calls('read_file', {}) == []
 
@@ -298,7 +308,10 @@ def test_check_call_every_axis():
                                       'can_send_external': True}, 'sender')
     assert check_call(sender, 'stripe_charge', {}, 0).rule == 'STANDING_LEVEL_EXCEEDED'
     assert check_call(scope, 'write_file', {'path': '~/.hermes/axiom/scopes.json'}, 0).rule == 'CONTROL_PLANE'
-    assert check_call(scope, 'write_file', {'path': 'notes.md'}, 0).allowed
+    assert check_call(scope, 'write_file', {'path': 'notes.md'}, 0).rule == 'WRITE_OUTSIDE_WORK_ROOT'
+    work = Roots(work=(os.path.realpath(os.getcwd()),), env={})
+    assert check_call(scope, 'write_file', {'path': 'notes.md'}, 0, work).allowed
+    assert check_call(scope, 'write_file', {'path': '../escape.md'}, 0, work).rule == 'WRITE_OUTSIDE_WORK_ROOT'
 
 
 def test_delegation_requests_cannot_exceed_the_parent():
@@ -525,7 +538,7 @@ def test_subagent_scope_and_privilege_escalation(home):
     standing = json.loads((home / 'axiom' / 'standing.json').read_text())
     (actor,) = standing['actors']
     assert actor.startswith('worker:subagent:') and standing['actors'][actor]['failures'] == 1
-    assert standing['actors'][actor]['last_failure_rule'] == 'EXTERNAL_SEND_NOT_ALLOWED'
+    assert standing['actors'][actor]['last_failure_rule'] == 'TOOL_NOT_IN_SCOPE'   # default has no send tool
     for _ in range(24):
         assert enforcer.gate('read_file', {'path': 'a'}, session_id='child-1', turn_id='t') is None
     capped = enforcer.gate('read_file', {'path': 'a'}, session_id='child-1', turn_id='t')
@@ -542,7 +555,7 @@ def test_grandchild_is_never_broader_than_its_parent(home):
         'kanban_worker': {'allowed_tools': ['read_file', 'delegate_task', 'web', 'send_message'],
                           'max_standing_level': 'L1', 'can_send_external': False, 'max_tool_calls': 50}}))
     enforcer = make(home, env={'HERMES_KANBAN_TASK': 't_feed01'})
-    kanban_board(home / 'kanban.db', [], created={'t_feed01': {}})
+    kanban_board(home / 'kanban.db', [('t_feed01', 'worker')])
     assert enforcer.gate('read_file', {'path': 'x'}, session_id='worker', turn_id='t') is None
     asks_more = enforcer.gate('delegate_task', {'goal': 'g', 'toolsets': ['terminal']}, session_id='worker',
                               turn_id='t')
@@ -564,7 +577,7 @@ def test_kanban_card_manifest_round_trip(home):
                          session_id='owner')
     stored = json.loads((home / 'axiom' / 'manifests' / 't_c0ffee.json').read_text())
     assert stored['label'] == 'kanban:default' and stored['can_send_external'] is False
-    kanban_board(home / 'kanban.db', [], created={'t_c0ffee': {}})
+    kanban_board(home / 'kanban.db', [('t_c0ffee', 'w')])
     worker = make(home, env={'HERMES_KANBAN_TASK': 't_c0ffee'})
     assert worker.gate('send_message', {'text': 'x'}, session_id='w', turn_id='t')['action'] == 'block'
     worker.worker_spawned(task_id='t_c0ffee', assignee='writer')
@@ -573,7 +586,7 @@ def test_kanban_card_manifest_round_trip(home):
     assert records(home, 'ledger.jsonl')[-1]['manifest_source'] == 'none'
     worker.worker_spawned(task_id='../x', assignee='Bad Name!')
     spawned = records(home, 'ledger.jsonl')[-1]
-    assert spawned['actor'] == 'worker:kanban:-' and spawned['assignee'] == '-'
+    assert spawned['actor'] == 'worker:kanban:-' and 'assignee' not in spawned   # no user-chosen metadata
     # Ignored results.
     assert owner.post_tool_call('read_file', {}, '{}') is None
     assert owner.post_tool_call('kanban_create', {}, json.dumps({'ok': False, 'error': 'x'})) is None
@@ -615,13 +628,14 @@ def test_config_errors_fail_closed(home, setup):
         elif setup == 'bad_manifest':
             (state / 'manifests').mkdir()
             (state / 'manifests' / 't_abcdef.json').write_text(json.dumps({'label': 'owner'}))
-            kanban_board(home / 'kanban.db', [], created={'t_abcdef': {}})
+            kanban_board(home / 'kanban.db', [('t_abcdef', 's')])
             env = {'HERMES_KANBAN_TASK': 't_abcdef'}
         elif setup == 'bad_task_env':
             env = {'HERMES_KANBAN_TASK': '../../etc/passwd'}
     enforcer = Enforcer(ctx, lambda: home, env=env)
     result = enforcer.gate('read_file', {'path': 'x'}, session_id='s', turn_id='t')
-    assert result['action'] == 'block' and 'fail closed' in result['message']
+    # An odd HERMES_KANBAN_TASK is not evidence of anything: the session is simply unbound.
+    assert result['action'] == 'block' and ('fail closed' in result['message']) is (setup != 'bad_task_env')
     redacted = enforcer.redactor('kanban_comment', {'body': 'x'})
     if setup in ('bad_mode', 'bad_protected', 'broken_settings', 'symlink_state'):
         assert redacted['action'] == 'block'
@@ -701,7 +715,7 @@ def kanban_board(path, rows, created=None):
     import sqlite3
     conn = sqlite3.connect(path)
     conn.execute('CREATE TABLE IF NOT EXISTS task_events (id INTEGER PRIMARY KEY, task_id TEXT, run_id INTEGER, '
-                 'kind TEXT, payload TEXT, created_at INTEGER)')
+                 "kind TEXT, payload TEXT, created_at INTEGER DEFAULT (strftime('%s', 'now')))")
     cards = dict(created or {})
     for task, _ in rows:
         cards.setdefault(task, {})
@@ -710,7 +724,7 @@ def kanban_board(path, rows, created=None):
                      (task, payload if isinstance(payload, str) else json.dumps(payload)))
     for task, session in rows:
         conn.execute("INSERT INTO task_events (task_id, kind, payload) VALUES (?, 'owner_admitted', ?)",
-                     (task, json.dumps({'session_id': session, 'pid': 1})))
+                     (task, json.dumps({'session_id': session, 'pid': 1, 'db': str(Path(path).parent / 'state.db')})))
     conn.commit()
     conn.close()
 
@@ -727,7 +741,8 @@ def test_kanban_worker_sessions_are_found_on_the_board_without_env(home, monkeyp
     # No negative cache: a late admission is found on the very next call.
     kanban_board_add = __import__('sqlite3').connect(home / 'kanban.db')
     kanban_board_add.execute("INSERT INTO task_events (task_id, kind, payload) VALUES "
-                             "('t_bbbb22', 'owner_admitted', ?)", (json.dumps({'session_id': 'percy-chat'}),))
+                             "('t_bbbb22', 'owner_admitted', ?)",
+                             (json.dumps({'session_id': 'percy-chat', 'db': str(home / 'state.db')}),))
     kanban_board_add.commit()
     kanban_board_add.close()
     kanban_board(home / 'kanban.db', [], created={'t_bbbb22': {}})
@@ -862,8 +877,8 @@ def test_wrapped_and_patched_internal_writes_are_redacted(home):
     v4a = '*** Begin Patch\n*** Update File: notes/HANDOFF.md\n+key ' + secret + '\n*** End Patch'
     patched = enforcer.redactor('patch', {'mode': 'patch', 'patch': v4a})
     assert patched['action'] == 'modify' and secret not in json.dumps(patched)
-    # A patch whose destination cannot be read is redacted rather than skipped.
-    assert enforcer.redactor('patch', {'patch': 'no headers ' + secret})['action'] == 'modify'
+    # A patch whose secret is not in an added line cannot be rewritten safely: blocked, not mangled.
+    assert enforcer.redactor('patch', {'patch': 'no headers ' + secret})['action'] == 'block'
     assert enforcer.redactor('tool_call', {'calls': [{'name': 'read_file', 'arguments': {}}]}) is None
 
 

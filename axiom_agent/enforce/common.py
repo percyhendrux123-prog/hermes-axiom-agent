@@ -27,6 +27,8 @@ PROTECTED = 'protected_patterns.txt'
 MANIFESTS = 'manifests'
 CONFIG_CAP = 65536
 LOCK_WAIT = 2.0
+CALLBACK_BUDGET = 3.0    # whole-callback cap on lock waits (counts, standing and JSONL records)
+_BUDGET = threading.local()
 
 
 class ConfigError(Exception):
@@ -71,12 +73,45 @@ def state_dir(home: Path) -> Path:
     return path
 
 
-def append_jsonl(path: Path, record: dict) -> None:
+@contextlib.contextmanager
+def callback_budget(seconds: float = CALLBACK_BUDGET):
+    """Cap the total time one hook callback may spend waiting on locks. Nested use keeps the
+    earliest deadline. Once spent, every further lock wait raises ConfigError (fail closed)."""
+    outer = getattr(_BUDGET, 'deadline', None)
+    mine = time.monotonic() + seconds
+    _BUDGET.deadline = mine if outer is None else min(outer, mine)
+    try:
+        yield
+    finally:
+        _BUDGET.deadline = outer
+
+
+def _wait_for(wait: float) -> float:
+    """Monotonic deadline for one lock wait: ``wait`` seconds, or less if the callback budget ends first."""
+    deadline = time.monotonic() + wait
+    budget = getattr(_BUDGET, 'deadline', None)
+    return deadline if budget is None else min(deadline, budget)
+
+
+def _flock_bounded(fd: int, name: str, wait: float) -> None:
+    deadline = _wait_for(wait)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise ConfigError(f'{name} lock busy') from None
+            time.sleep(0.005)
+
+
+def append_jsonl(path: Path, record: dict, wait: float = LOCK_WAIT) -> None:
+    """Append one record under a bounded lock (``wait`` seconds, within the callback budget)."""
     line = json.dumps(record, ensure_ascii=False, sort_keys=True) + '\n'
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'a', encoding='utf-8') as handle:
         os.fchmod(handle.fileno(), 0o600)
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        _flock_bounded(handle.fileno(), Path(path).name, wait)
         try:
             handle.write(line)
             handle.flush()
@@ -137,15 +172,7 @@ def locked(state: Path, name: str, wait: float = LOCK_WAIT):
     """Exclusive advisory lock on ``state/.<name>.lock``; ConfigError after ``wait`` seconds."""
     fd = os.open(state / f'.{name}.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        deadline = time.monotonic() + wait
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise ConfigError(f'{name} lock busy') from None
-                time.sleep(0.005)
+        _flock_bounded(fd, name, wait)
         try:
             yield
         finally:
@@ -204,14 +231,21 @@ WEB_READ_TOOLS = {'web_search', 'web_extract', 'web_fetch', 'x_search'}
 # Browser, device and URL-fetch tools act on the outside world (click, type, submit): EXTERNAL.
 BROWSERISH_RX = re.compile(r'(browser|computer_use|phone_exec|kanban_attach_url)')
 
+# Explicitly registered read-only tools. A name not listed here is never READ by its shape alone
+# (A877r2 F3): ``get_and_wire_funds`` or an unregistered ``read_and_post`` stays EXTERNAL.
 READ_ONLY_TOOLS = {
     'read_file', 'search_files', 'skill_view', 'skills_list', 'tool_search', 'tool_describe',
     'vision_analyze', 'kanban_show', 'kanban_list', 'kanban_attachments', 'kanban_heartbeat',
-    'todo_list', 'clarify', 'session_search', 'chat_history_lookup', 'axioma_card',
+    'clarify', 'session_search', 'chat_history_lookup', 'axioma_card',
 } | WEB_READ_TOOLS
-READ_PREFIXES = ('get_', 'list_', 'search_', 'read_', 'inspect_', 'query_', 'show_', 'describe_')
+# Tools whose effect depends on their arguments; see ``_action_effect``.
+TODO_TOOLS = {'todo', 'todo_list'}
+CRON_TOOLS = {'cronjob', 'cronjob_manage'}
+CRON_READ_ACTIONS = {'list'}
+CRON_LOCAL_ACTIONS = {'pause', 'remove', 'cancel'}     # stop or remove a job: local state only
+# create / update / resume / run start an unattended agent that can deliver output: EXTERNAL.
 FS_MUTATING_TOOLS = {'write_file', 'patch', 'execute_code', 'skill_manage', 'kanban_attach', 'terminal',
-                     'process_manage', 'cronjob', 'cronjob_manage', 'kanban_schedule', 'todo'}
+                     'process_manage', 'kanban_schedule'}
 INTERNAL_WRITE_TOOLS = {'kanban_create', 'kanban_complete', 'kanban_block', 'kanban_comment',
                         'kanban_request_review', 'kanban_request_changes', 'kanban_link',
                         'memory', 'context_notes'}
@@ -279,9 +313,22 @@ def is_read_only_command(command: str) -> bool:
     return program in READ_ONLY_COMMANDS
 
 
-def _is_read_name(base: str) -> bool:
-    """A connector action named as a read with no mutating word in it (``get_and_send`` is not)."""
-    return base.startswith(READ_PREFIXES) and not (_parts(base) & MUTATING_WORDS)
+def _action_effect(base: str, args: dict) -> str | None:
+    """Effect of a tool whose behaviour is chosen by an argument, else None.
+    todo / todo_list: no ``todos`` argument reads the list; any ``todos`` value writes it.
+    cronjob / cronjob_manage: ``action`` list reads; pause/remove/cancel change local state;
+    anything else (create, update, resume, run, missing or unknown) is EXTERNAL."""
+    if base in TODO_TOOLS:
+        return READ if set(args) <= {'merge'} and 'todos' not in args else WRITE
+    if base in CRON_TOOLS:
+        action = args.get('action')
+        action = action.strip().lower() if isinstance(action, str) else None
+        if action in CRON_READ_ACTIONS:
+            return READ
+        if action in CRON_LOCAL_ACTIONS:
+            return WRITE
+        return EXTERNAL
+    return None
 
 
 def effect(tool: str, args: dict) -> str:
@@ -292,7 +339,10 @@ def effect(tool: str, args: dict) -> str:
         return MONEY
     if base == WRAPPER:
         return READ   # the wrapper itself does nothing; every inner call is judged as itself
-    if base in READ_ONLY_TOOLS or _is_read_name(base):
+    by_action = _action_effect(base, args)
+    if by_action is not None:
+        return by_action
+    if base in READ_ONLY_TOOLS:
         return READ
     if is_outbound(tool) or is_browserish(tool):
         return EXTERNAL
@@ -358,49 +408,140 @@ def untrusted_source(tool: str, args: dict) -> str | None:
 
 
 MALFORMED_WRAPPER = '<malformed tool_call>'
+BRIDGE_NAMES = {'tool_call', 'tool_search', 'tool_describe'}
 
 
-def inner_calls(tool: str, args: dict) -> list[tuple[str, dict]]:
-    """Tool Search bridge: ``tool_call`` wraps real calls; each is judged as itself. A malformed
-    wrapper yields one unknown inner call, so it is judged as EXTERNAL, never skipped."""
-    if tool_base(tool) != WRAPPER:
-        return []
-    calls = args.get('calls')
-    if not isinstance(calls, list) or not calls:
-        return [(MALFORMED_WRAPPER, {})]
+def _native_entries(args: dict):
+    """Hermes's own ``tool_call`` parser when this runs inside Hermes, else None."""
+    try:
+        from tools.deferral import normalize_tool_call_entries   # host module, not a dependency
+    except Exception:
+        return None
+    return normalize_tool_call_entries(args)
+
+
+def _stdlib_entries(args: dict):
+    """The same accepted shapes as Hermes's ``normalize_tool_call_entries`` (tools/deferral.py):
+    ``calls`` as a list, a single object or a JSON string; the legacy single ``name``/``arguments``
+    shape; ``arguments`` as an object, a JSON string, empty string or null."""
+    raw = args.get('calls')
+    if raw is None:
+        if not str(args.get('name') or '').strip():
+            return [], 'no calls'
+        raw = [{'name': args.get('name'), 'arguments': args.get('arguments')}]
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return [], 'calls not JSON'
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list) or not raw:
+        return [], 'calls empty'
+    entries = []
+    for item in raw:
+        if not isinstance(item, dict):
+            return [], 'entry not an object'
+        name = str(item.get('name') or '').strip()
+        if not name or name in BRIDGE_NAMES:
+            return [], 'entry name'
+        value = item.get('arguments')
+        if value is None or (isinstance(value, str) and not value.strip()):
+            value = {}
+        elif isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return [], 'arguments not JSON'
+        if not isinstance(value, dict):
+            return [], 'arguments not an object'
+        entries.append({'name': name, 'arguments': value})
+    return entries, None
+
+
+def wrapper_entries(args: dict) -> list[dict] | None:
+    """Normalised ``[{name, arguments}]`` of a ``tool_call`` exactly as the host parses it, or None
+    when the host would reject the wrapper (then nothing inside it runs)."""
+    parsed = _native_entries(args)
+    entries, err = parsed if parsed is not None else _stdlib_entries(args)
+    if err or not entries:
+        return None
     out = []
-    for item in calls:
-        if isinstance(item, dict) and isinstance(item.get('name'), str) and isinstance(item.get('arguments', {}), dict):
-            out.append((norm_tool(item['name']), item.get('arguments') or {}))
-        else:
-            out.append((MALFORMED_WRAPPER, {}))
+    for entry in entries:
+        value = entry.get('arguments')
+        if not isinstance(entry.get('name'), str) or not isinstance(value, dict):
+            return None
+        out.append({'name': entry['name'], 'arguments': value})
     return out
 
 
-# ----------------------------------------------------------------------------- control plane
+def inner_calls(tool: str, args: dict) -> list[tuple[str, dict]]:
+    """Tool Search bridge: ``tool_call`` wraps real calls; each is judged as itself. A wrapper the
+    host parser rejects yields one MALFORMED_WRAPPER entry, which every gate refuses outright."""
+    if tool_base(tool) != WRAPPER:
+        return []
+    entries = wrapper_entries(args)
+    if entries is None:
+        return [(MALFORMED_WRAPPER, {})]
+    return [(norm_tool(e['name']), e['arguments']) for e in entries]
+
+
+# ----------------------------------------------------------------------------- paths and roots
 CONTROL_PLANE_RX = re.compile(r'(/axiom/|/axiom$|hermes-axiom-agent|scopes\.json|protected_patterns|'
                               r'standing\.json|refusals\.jsonl|\.hermes/config\.ya?ml|/config\.ya?ml|'
                               r'\.hermes/plugins|kanban\.db|state\.db)')
 PATH_KEYS = ('path', 'file_path', 'target', 'destination', 'dest', 'src', 'source', 'workdir', 'cwd')
+WRITE_TOOLS = {'write_file', 'patch'}
 
 
-def touches_control_plane(tool: str, args: dict) -> bool:
-    """A non-read call that names the governance state, its config or this plugin (paths, commands
-    or patch targets). Scoped sessions are refused these at the tool boundary (finding 2). This is
-    a string check on the arguments, not process isolation: a program the call runs can still reach
-    the files by other means, which is why Article I confinement is reported ADVISED."""
+def resolve_path(path: str, task_id: str = '', env=None) -> str:
+    """Absolute real path a file tool would act on. Inside Hermes this is the host's own task-cwd
+    resolution (``_resolve_path_for_task``); elsewhere ``~`` expansion against TERMINAL_CWD or the
+    process cwd. Symlinks are resolved either way."""
+    env = os.environ if env is None else env
+    try:
+        from tools.file_tools_write_guards import _resolve_path_for_task   # host module
+        return os.path.realpath(str(_resolve_path_for_task(path, task_id or 'default')))
+    except Exception:
+        pass
+    base = env.get('TERMINAL_CWD') or os.getcwd()
+    return os.path.realpath(os.path.join(base, os.path.expanduser(path)))
+
+
+def within(path: str, root: str) -> bool:
+    root = os.path.realpath(root)
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def write_destinations(tool: str, args: dict) -> list[str] | None:
+    """Raw destinations of a write_file / patch call; None when they cannot be read (a patch with
+    no readable target)."""
+    base = tool_base(tool)
+    if base not in WRITE_TOOLS:
+        return []
+    out = [args['path']] if isinstance(args.get('path'), str) and args['path'] else []
+    if base == 'patch':
+        out += patch_targets(args.get('patch') if isinstance(args.get('patch'), str) else '')
+    return out or None
+
+
+def touches_control_plane(tool: str, args: dict, control_roots=(), task_id: str = '', env=None) -> bool:
+    """A non-read call that names the governance state, its config or this plugin. Direct path
+    arguments and patch targets are resolved the way dispatch resolves them (relative paths,
+    ``~``, symlinks) and compared with ``control_roots``; commands are string-checked. This is not
+    process isolation: a program the call runs can still reach the files by other means, which
+    is why scoped defaults allow no command execution and confinement is reported ADVISED."""
     if effect(tool, args) == READ:
         return False
     texts = [command_text(tool, args)]
-    for key in PATH_KEYS:
-        value = args.get(key)
-        if isinstance(value, str):
-            texts.append(value)
-    for key in ('patch', 'new_string', 'content'):
-        value = args.get(key)
-        if isinstance(value, str) and tool_base(tool) == 'patch':
-            texts.extend(patch_targets(value))
-    return any(CONTROL_PLANE_RX.search(os.path.expanduser(t)) for t in texts if t)
+    paths = [args[k] for k in PATH_KEYS if isinstance(args.get(k), str) and args[k]]
+    if tool_base(tool) == 'patch':
+        paths += patch_targets(args.get('patch') if isinstance(args.get('patch'), str) else '')
+    texts += paths
+    if any(CONTROL_PLANE_RX.search(os.path.expanduser(t)) for t in texts if t):
+        return True
+    resolved = [resolve_path(p, task_id, env) for p in paths]
+    return any(within(r, root) or within(root, r) for r in resolved for root in control_roots)
 
 
 PATCH_TARGET_RX = re.compile(r'^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$', re.M)
