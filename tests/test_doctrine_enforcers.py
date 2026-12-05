@@ -13,7 +13,7 @@ import pytest
 from axiom_agent.enforce import common
 from axiom_agent.enforce.axiom_delegation_gate import (DEFAULTS, ScopeManifest, check_call, check_delegation,
                                                        child_manifest_for_card, load_scopes,
-                                                       load_worker_manifest, manifest_path)
+                                                       load_worker_manifest, manifest_path, UNBOUND)
 from axiom_agent.enforce.axiom_secret_guard import (ScanLimit, entropy, is_internal_record, load_protected,
                                                     redact_args, redact_text, scan, scan_args)
 from axiom_agent.enforce.axiom_taint_guard import CAUTION, TaintBook, hold_message, judge
@@ -131,12 +131,12 @@ def test_protected_patterns_file(tmp_path):
 
 
 def test_argument_walk_redaction_and_limits(monkeypatch):
-    args = {'to': 'x', 'body': [f'key {FAKE["OPENAI_KEY"]}', ('4111111111111111', 7)], 'n': 3, 'ok': None}
+    args = {'to': 'x', 'body': [f'key {FAKE["OPENAI_KEY"]}', ('card 4111111111111111', 7)], 'n': 3, 'ok': None}
     assert [f.rule for f in scan_args(args)] == ['OPENAI_KEY', 'PAN']
     redacted, found = redact_args(args)
     assert len(found) == 2 and redacted['n'] == 3 and redacted['ok'] is None
     assert redacted['body'][0] == 'key [REDACTED:ARTICLE_IX:OPENAI_KEY]'
-    assert redacted['body'][1] == ('[REDACTED:ARTICLE_IX:PAN]', 7)
+    assert redacted['body'][1] == ('card [REDACTED:ARTICLE_IX:PAN]', 7)
     assert redact_args('clean') == ('clean', [])
     deep = 'x'
     for _ in range(40):
@@ -185,6 +185,7 @@ def test_tool_classification():
     assert common.untrusted_source('browser_exec', {}) == 'browser'
     assert common.untrusted_source('gmail__read_email', {}) == 'email_or_message'
     assert common.untrusted_source('webhook_ingest', {}) == 'webhook'
+    assert common.untrusted_source('send_webhook', {}) is None
     assert common.untrusted_source('axiom_registry__get_recent_signals', {}) == 'social'
     assert common.untrusted_source('terminal', {'command': 'curl https://example.com'}) == 'terminal_fetch'
     assert common.untrusted_source('terminal', {'command': 'ls'}) is None
@@ -200,16 +201,19 @@ def test_tool_classification():
     assert common.is_consequential('some_unknown_tool', {})
     assert common.is_consequential('send_message', {})
     assert not common.is_consequential('search_files', {})
-    assert not common.is_consequential('browser_exec', {})
+    assert common.is_consequential('browser_exec', {})          # a browser can click and submit
     assert common.is_consequential('kanban_create', {})
     assert common.is_network_egress('terminal', {'command': 'curl -d x https://h'})
     assert common.is_network_egress('web_search', {})
     assert not common.is_network_egress('terminal', {'command': 'ls'})
     assert common.command_text('read_file', {}) == ''
+    bad = (common.MALFORMED_WRAPPER, {})
     assert common.inner_calls('tool_call', {'calls': [{'name': 'mcp__x__send_message', 'arguments': {'a': 1}},
                                                       {'name': 'y', 'arguments': 'bad'}, 'junk']}) == [
-        ('x__send_message', {'a': 1}), ('y', {})]
-    assert common.inner_calls('tool_call', {'calls': 'bad'}) == []
+        ('x__send_message', {'a': 1}), bad, bad]
+    assert common.inner_calls('tool_call', {'calls': 'bad'}) == [bad]
+    assert common.inner_calls('tool_call', {'calls': []}) == [bad]
+    assert common.is_external(common.MALFORMED_WRAPPER, {})                # unknown: judged EXTERNAL
     assert common.inner_calls('read_file', {}) == []
 
 
@@ -289,7 +293,12 @@ def test_check_call_every_axis():
     assert check_call(scope, 'read_file', {}, 3).rule == 'MAX_TOOL_CALLS'
     assert check_call(scope, 'terminal', {}, 0).rule == 'TOOL_NOT_IN_SCOPE'
     assert check_call(scope, 'send_message', {}, 0).rule == 'EXTERNAL_SEND_NOT_ALLOWED'
-    assert check_call(scope, 'stripe_charge', {}, 0).rule == 'STANDING_LEVEL_EXCEEDED'
+    assert check_call(scope, 'stripe_charge', {}, 0).rule == 'EXTERNAL_SEND_NOT_ALLOWED'   # money leaves too
+    sender = ScopeManifest.from_spec({'allowed_tools': ['stripe_*', 'write_file'], 'max_standing_level': 'L2',
+                                      'can_send_external': True}, 'sender')
+    assert check_call(sender, 'stripe_charge', {}, 0).rule == 'STANDING_LEVEL_EXCEEDED'
+    assert check_call(scope, 'write_file', {'path': '~/.hermes/axiom/scopes.json'}, 0).rule == 'CONTROL_PLANE'
+    assert check_call(scope, 'write_file', {'path': 'notes.md'}, 0).allowed
 
 
 def test_delegation_requests_cannot_exceed_the_parent():
@@ -307,21 +316,24 @@ def test_worker_manifests(tmp_path):
     scopes = load_scopes(tmp_path / 'none.json')
     assert manifest_path(tmp_path, '../etc') is None
     with pytest.raises(ConfigError):
-        load_worker_manifest(tmp_path, 'not-a-task', scopes)
-    assert load_worker_manifest(tmp_path, 't_abc123', scopes) == scopes['kanban_worker']
+        load_worker_manifest(tmp_path, 'not-a-task', scopes, False)
+    assert load_worker_manifest(tmp_path, 't_abc123', scopes, False) == scopes['kanban_worker']
+    assert load_worker_manifest(tmp_path, 't_abc123', scopes, True) is UNBOUND   # worker-made card, no binding
     path = manifest_path(tmp_path, 't_abc123')
     path.parent.mkdir()
     path.write_text('{nope')
     with pytest.raises(ConfigError):
-        load_worker_manifest(tmp_path, 't_abc123', scopes)
+        load_worker_manifest(tmp_path, 't_abc123', scopes, False)
     scoped = ScopeManifest.from_spec({'allowed_tools': ['read_file']}, 'p')
     card = child_manifest_for_card(scoped, scopes, 'writer')
     path.write_text(json.dumps(card.to_json()))
-    assert load_worker_manifest(tmp_path, 't_abc123', scopes) == card
-    assert card.label == 'kanban:writer' and not card.allows_tool('terminal')
-    assert child_manifest_for_card(ScopeManifest.owner(), scopes, None).label == 'kanban:unassigned'
+    assert load_worker_manifest(tmp_path, 't_abc123', scopes, True) == card
+    assert card.label == 'kanban:default' and not card.allows_tool('terminal')
+    assert child_manifest_for_card(ScopeManifest.owner(), scopes, None).label == 'kanban:default'
+    assert child_manifest_for_card(ScopeManifest.owner(), scopes, 'Bad Name!').label == 'kanban:default'
     scopes['profile:writer'] = ScopeManifest.from_spec({'can_send_external': True, 'max_standing_level': 'L2'}, 'w')
     assert child_manifest_for_card(ScopeManifest.owner(), scopes, 'writer').can_send_external
+    assert child_manifest_for_card(ScopeManifest.owner(), scopes, 'writer').label == 'kanban:writer'
     assert not child_manifest_for_card(scoped, scopes, 'writer').can_send_external
 
 
@@ -350,11 +362,14 @@ def test_taint_marks_holds_and_cannot_be_downgraded():
     assert book.sources('s', 't9') == ['email_or_message']
     book.clear('s')
     assert book.sources('s', 't9') is None
+    # A full book never evicts live taint: it saturates and holds everything until restart.
     small = TaintBook(cap=2)
     for index in range(20):
         small.mark('s', f't{index}', 'web', f'tool{index}')
-    small.mark('s', 't19', 'web', 'tool19')
-    assert small.sources('s', 't0') is None and small.sources('s', 't19') == ['web']
+    assert small.saturated and small.sources('s', 't0') == ['saturated', 'web']
+    assert small.sources('clean', 'x') == ['saturated']
+    small.clear('s')
+    assert small.sources('clean', 'x') == ['saturated']
     assert CAUTION in hold_message('write_file', ['web'])
 
 
@@ -364,8 +379,30 @@ def home(tmp_path):
     return tmp_path / 'home'
 
 
+OWNERS = ('s', 'sess-1', 'owner-s', 'owner', 'o', 'percy-chat', 'owner0', 'owner1', 'owner2', 'owner3')
+
+
+def session_store(home, owners=OWNERS, children=(), kanban=()):
+    """Hermes's state.db sessions table: owners are top-level, children have a parent."""
+    import sqlite3
+    home.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(home / 'state.db')
+    conn.execute('CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, source TEXT, parent_session_id TEXT)')
+    rows = [(sid, 'cli', None) for sid in owners] + [(sid, 'cli', 'parent') for sid in children] + \
+        [(sid, 'kanban', None) for sid in kanban]
+    conn.executemany('INSERT OR REPLACE INTO sessions VALUES (?, ?, ?)', rows)
+    conn.commit()
+    conn.close()
+
+
+def bound(home, sid):
+    from axiom_agent.enforce.common import sha256
+    return json.loads((home / 'axiom' / 'sessions' / f'{sha256(sid)[:32]}.json').read_text())
+
+
 def make(home, mode='enforce', env=None, ctx=None):
     home.mkdir(exist_ok=True)
+    session_store(home)
     return Enforcer(ctx or Ctx(enforcement=mode), lambda: home, env={} if env is None else env)
 
 
@@ -391,7 +428,7 @@ def test_off_mode_does_nothing(home):
 def test_outbound_secret_is_blocked_and_only_its_hash_is_logged(home):
     enforcer = make(home)
     secret = FAKE['GITHUB_TOKEN']
-    result = enforcer.gate('mcp__pkfit_coachapp__send_message', {'text': f'here {secret} and 4111111111111111'},
+    result = enforcer.gate('mcp__pkfit_coachapp__send_message', {'text': f'here {secret} and card 4111111111111111'},
                            session_id='sess-1', turn_id='t1', tool_call_id='c1')
     assert result['action'] == 'block' and 'STOP' in result['message'] and 'Article IX' in result['message']
     (event,) = records(home, 'refusals.jsonl')
@@ -474,7 +511,14 @@ def test_subagent_scope_and_privilege_escalation(home):
     enforcer = make(home)
     enforcer.subagent_start(parent_session_id='owner-s', child_session_id='child-1', child_role='leaf')
     bind = records(home, 'ledger.jsonl')[-1]
-    assert bind['verdict'] == 'SCOPE_BIND' and bind['manifest']['can_send_external'] is False
+    assert bind['verdict'] == 'SCOPE_BIND' and bind['label'] == 'subagent:leaf' and 'manifest' not in bind
+    stored = bound(home, 'child-1')['manifest']
+    assert stored['can_send_external'] is False
+    assert bind['manifest_sha256'] == hashlib.sha256(json.dumps(stored, sort_keys=True).encode()).hexdigest()
+    # A second start for the same child never replaces its binding.
+    enforcer.subagent_start(parent_session_id='owner-s', child_session_id='child-1', child_role='orchestrator')
+    assert records(home, 'ledger.jsonl')[-1]['verdict'] == 'SCOPE_BIND_EXISTS'
+    assert bound(home, 'child-1')['manifest'] == stored
     blocked = enforcer.gate('send_message', {'text': 'hello'}, session_id='child-1', turn_id='t')
     assert blocked['action'] == 'block' and 'Article I' in blocked['message']
     assert enforcer.gate('send_message', {'text': 'hello'}, session_id='owner-s', turn_id='t') is None
@@ -498,6 +542,7 @@ def test_grandchild_is_never_broader_than_its_parent(home):
         'kanban_worker': {'allowed_tools': ['read_file', 'delegate_task', 'web', 'send_message'],
                           'max_standing_level': 'L1', 'can_send_external': False, 'max_tool_calls': 50}}))
     enforcer = make(home, env={'HERMES_KANBAN_TASK': 't_feed01'})
+    kanban_board(home / 'kanban.db', [], created={'t_feed01': {}})
     assert enforcer.gate('read_file', {'path': 'x'}, session_id='worker', turn_id='t') is None
     asks_more = enforcer.gate('delegate_task', {'goal': 'g', 'toolsets': ['terminal']}, session_id='worker',
                               turn_id='t')
@@ -505,7 +550,7 @@ def test_grandchild_is_never_broader_than_its_parent(home):
         records(home, 'refusals.jsonl')[-1])
     assert enforcer.gate('delegate_task', {'goal': 'g', 'toolsets': ['web']}, session_id='worker', turn_id='t') is None
     enforcer.subagent_start(parent_session_id='worker', child_session_id='grandchild')
-    manifest = records(home, 'ledger.jsonl')[-1]['manifest']
+    manifest = bound(home, 'grandchild')['manifest']
     assert manifest['can_send_external'] is False and manifest['max_standing_level'] == 'L1'
     assert manifest['max_tool_calls'] == 50
     for tool in ('send_message', 'terminal', 'write_file'):
@@ -518,13 +563,17 @@ def test_kanban_card_manifest_round_trip(home):
     owner.post_tool_call('kanban_create', {'assignee': 'writer'}, json.dumps({'ok': True, 'task_id': 't_c0ffee'}),
                          session_id='owner')
     stored = json.loads((home / 'axiom' / 'manifests' / 't_c0ffee.json').read_text())
-    assert stored['label'] == 'kanban:writer' and stored['can_send_external'] is False
+    assert stored['label'] == 'kanban:default' and stored['can_send_external'] is False
+    kanban_board(home / 'kanban.db', [], created={'t_c0ffee': {}})
     worker = make(home, env={'HERMES_KANBAN_TASK': 't_c0ffee'})
     assert worker.gate('send_message', {'text': 'x'}, session_id='w', turn_id='t')['action'] == 'block'
     worker.worker_spawned(task_id='t_c0ffee', assignee='writer')
     assert records(home, 'ledger.jsonl')[-1]['manifest_source'] == 'card'
     worker.worker_spawned(task_id='t_000000')
-    assert records(home, 'ledger.jsonl')[-1]['manifest_source'] == 'kanban_worker default'
+    assert records(home, 'ledger.jsonl')[-1]['manifest_source'] == 'none'
+    worker.worker_spawned(task_id='../x', assignee='Bad Name!')
+    spawned = records(home, 'ledger.jsonl')[-1]
+    assert spawned['actor'] == 'worker:kanban:-' and spawned['assignee'] == '-'
     # Ignored results.
     assert owner.post_tool_call('read_file', {}, '{}') is None
     assert owner.post_tool_call('kanban_create', {}, json.dumps({'ok': False, 'error': 'x'})) is None
@@ -566,6 +615,7 @@ def test_config_errors_fail_closed(home, setup):
         elif setup == 'bad_manifest':
             (state / 'manifests').mkdir()
             (state / 'manifests' / 't_abcdef.json').write_text(json.dumps({'label': 'owner'}))
+            kanban_board(home / 'kanban.db', [], created={'t_abcdef': {}})
             env = {'HERMES_KANBAN_TASK': 't_abcdef'}
         elif setup == 'bad_task_env':
             env = {'HERMES_KANBAN_TASK': '../../etc/passwd'}
@@ -618,27 +668,46 @@ def test_non_dict_arguments_and_unrecordable_errors(home, monkeypatch):
     monkeypatch.setattr('axiom_agent.enforce.runtime.state_dir', lambda home: (_ for _ in ()).throw(OSError()))
     assert enforcer.gate('read_file', {}, session_id='s')['action'] == 'block'
     assert enforcer.worker_spawned(task_id='t_abc123') is None
-    enforcer.subagent_start(parent_session_id='o', child_session_id='c')   # error is swallowed after marking
-    assert enforcer.degraded
+    assert enforcer.subagent_start(parent_session_id='o', child_session_id='c') is None   # observer: swallowed
 
 
-def test_child_registry_is_bounded(home, monkeypatch):
-    monkeypatch.setattr('axiom_agent.enforce.runtime.MAX_CHILDREN', 2)
+def test_identity_cache_is_bounded_and_positive_only(home, monkeypatch):
+    monkeypatch.setattr('axiom_agent.enforce.runtime.CACHE_CAP', 2)
     enforcer = make(home)
     for index in range(4):
-        enforcer.subagent_start(parent_session_id='o', child_session_id=f'c{index}')
-    assert list(enforcer.children) == ['c2', 'c3']
-    for index in range(4):
         enforcer.gate('read_file', {'path': 'x'}, session_id=f'owner{index}', turn_id='t')
-    assert len(enforcer.owner_sessions) == 2
+    assert list(enforcer.known) == ['owner2', 'owner3']
+    enforcer.gate('read_file', {'path': 'x'}, session_id='stranger', turn_id='t')
+    assert 'stranger' not in enforcer.known
+    # A stranger that later appears in the session store is found on the next call.
+    session_store(home, owners=('stranger',))
+    assert enforcer.gate('read_file', {'path': 'x'}, session_id='stranger', turn_id='t') is None
+
+
+def test_subagent_sessions_without_a_binding_are_unbound(home):
+    enforcer = make(home)
+    session_store(home, owners=(), children=('kid',), kanban=('kanban-sess',))
+    for sid in ('kid', 'kanban-sess', ''):
+        assert enforcer.gate('read_file', {'path': 'x'}, session_id=sid, turn_id='t')['action'] == 'block'
+    actors = [e['actor'] for e in records(home, 'refusals.jsonl')]
+    assert actors[0].startswith('unbound:subagent:') and actors[1].startswith('unbound:kanban:')
+    assert actors[2] == 'unbound:unknown:'
 
 
 # ----------------------------------------------------------------------------- shared owner process
-def kanban_board(path, rows):
+def kanban_board(path, rows, created=None):
+    """Board events: 'created' for each card (payload as given, else owner-made {}), then
+    'owner_admitted' (task, session) rows."""
     import sqlite3
     conn = sqlite3.connect(path)
-    conn.execute('CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, run_id INTEGER, kind TEXT, '
-                 'payload TEXT, created_at INTEGER)')
+    conn.execute('CREATE TABLE IF NOT EXISTS task_events (id INTEGER PRIMARY KEY, task_id TEXT, run_id INTEGER, '
+                 'kind TEXT, payload TEXT, created_at INTEGER)')
+    cards = dict(created or {})
+    for task, _ in rows:
+        cards.setdefault(task, {})
+    for task, payload in cards.items():
+        conn.execute("INSERT INTO task_events (task_id, kind, payload) VALUES (?, 'created', ?)",
+                     (task, payload if isinstance(payload, str) else json.dumps(payload)))
     for task, session in rows:
         conn.execute("INSERT INTO task_events (task_id, kind, payload) VALUES (?, 'owner_admitted', ?)",
                      (task, json.dumps({'session_id': session, 'pid': 1})))
@@ -655,18 +724,27 @@ def test_kanban_worker_sessions_are_found_on_the_board_without_env(home, monkeyp
     assert blocked['action'] == 'block' and 'kanban:unassigned' not in blocked['message']
     assert records(home, 'refusals.jsonl')[-1]['actor'] == 'worker:kanban:t_aaaa11'
     assert enforcer.gate('send_message', {'text': 'x'}, session_id='percy-chat', turn_id='t') is None
-    # A "not kanban" answer is cached briefly, then checked again (a late admission is still found).
+    # No negative cache: a late admission is found on the very next call.
     kanban_board_add = __import__('sqlite3').connect(home / 'kanban.db')
     kanban_board_add.execute("INSERT INTO task_events (task_id, kind, payload) VALUES "
                              "('t_bbbb22', 'owner_admitted', ?)", (json.dumps({'session_id': 'percy-chat'}),))
     kanban_board_add.commit()
     kanban_board_add.close()
-    assert enforcer.gate('send_message', {'text': 'x'}, session_id='percy-chat', turn_id='t') is None
-    monkeypatch.setattr('axiom_agent.enforce.runtime.NEGATIVE_TTL', 0.0)
+    kanban_board(home / 'kanban.db', [], created={'t_bbbb22': {}})
     assert enforcer.gate('send_message', {'text': 'x'}, session_id='percy-chat', turn_id='t')['action'] == 'block'
-    monkeypatch.setattr('axiom_agent.enforce.runtime.MAX_CHILDREN', 1)
-    enforcer.gate('read_file', {'path': 'x'}, session_id='another', turn_id='t')
-    assert list(enforcer.kanban_cache) == ['another']
+    # A card admitted on the board but never created there is unbound; a worker-made card with
+    # no stored binding is unbound too.
+    kanban_board(home / 'kanban.db', [], created={'t_eeee55': {'creator_task_id': 't_aaaa11'}})
+    with __import__('sqlite3').connect(home / 'kanban.db') as conn:
+        conn.execute("INSERT INTO task_events (task_id, kind, payload) VALUES ('t_ffff66', 'owner_admitted', ?)",
+                     (json.dumps({'session_id': 'ghost'}),))
+        conn.execute("INSERT INTO task_events (task_id, kind, payload) VALUES ('t_eeee55', 'owner_admitted', ?)",
+                     (json.dumps({'session_id': 'made-by-worker'}),))
+    enforcer.gate('read_file', {'path': 'x'}, session_id='ghost', turn_id='t')
+    assert records(home, 'refusals.jsonl')[-1]['actor'] == 'unbound:kanban:t_ffff66'
+    enforcer.gate('read_file', {'path': 'x'}, session_id='made-by-worker', turn_id='t')
+    assert 'scope unbound' in json.dumps(records(home, 'refusals.jsonl')[-1]) or \
+        records(home, 'refusals.jsonl')[-1]['actor'] == 'worker:kanban:t_eeee55'
 
 
 def test_kanban_board_location_and_unreadable_board(tmp_path):
@@ -684,7 +762,7 @@ def test_kanban_board_location_and_unreadable_board(tmp_path):
                       env={'HERMES_KANBAN_DB': str(tmp_path / 'broken.db')})
     result = broken.gate('read_file', {'path': 'x'}, session_id='s', turn_id='t')
     assert result['action'] == 'block' and 'kanban board unreadable' in result['message']
-    assert broken.gate('read_file', {'path': 'x'}, session_id='', turn_id='t') is None   # no session id
+    assert broken.gate('read_file', {'path': 'x'}, session_id='', turn_id='t')['action'] == 'block'   # no id
 
 
 def test_bindings_and_counts_are_shared_across_plugin_instances(home):
@@ -709,10 +787,12 @@ def test_counts_file_is_bounded_and_fails_closed_when_malformed(home, monkeypatc
     for index in range(3):
         enforcer.subagent_start(parent_session_id='o', child_session_id=f'c{index}')
         enforcer.gate('read_file', {'path': 'a'}, session_id=f'c{index}', turn_id='t')
-    assert len(json.loads((home / 'axiom' / 'counts.json').read_text())) == 2
-    (home / 'axiom' / 'counts.json').write_text('[]')
+    counts = home / 'axiom' / 'counts-enforce.json'
+    assert len(json.loads(counts.read_text())) == 2
+    assert records(home, 'refusals.jsonl')[-1]['detail'].endswith('call quota store is full')
+    counts.write_text('[]')
     assert enforcer.gate('read_file', {'path': 'a'}, session_id='c1', turn_id='t')['action'] == 'block'
     from axiom_agent.enforce.common import sha256
     key = 'session:' + sha256('c1')[:32]
-    (home / 'axiom' / 'counts.json').write_text(json.dumps({key: 'many'}))
+    counts.write_text(json.dumps({key: 'many'}))
     assert enforcer.gate('read_file', {'path': 'a'}, session_id='c1', turn_id='t')['action'] == 'block'

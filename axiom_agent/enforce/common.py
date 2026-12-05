@@ -182,7 +182,7 @@ def _parts(name: str) -> set[str]:
 
 
 OUTBOUND_VERBS = {'send', 'post', 'publish', 'reply', 'tweet', 'webhook', 'notify', 'upload', 'invite',
-                  'share', 'dm', 'sms', 'broadcast', 'email', 'forward', 'respond', 'submit'}
+                  'share', 'dm', 'sms', 'broadcast', 'forward', 'respond', 'submit'}
 MONEY_WORDS = {'pay', 'payment', 'payments', 'charge', 'refund', 'purchase', 'checkout', 'invoice',
                'payout', 'transfer', 'billing', 'stripe', 'subscribe', 'subscription'}
 MUTATING_WORDS = {'create', 'update', 'delete', 'remove', 'set', 'add', 'write', 'edit', 'assign', 'release',
@@ -225,6 +225,8 @@ GIT_LIST_ONLY = {'branch': {'-a', '-r', '-v', '-vv', '--list', '--all', '--show-
 WRITING_FLAGS_RX = re.compile(r'^(-o|--output|-fprint|-fls|-fprintf|-delete|-exec|-execdir|-ok|--ext-diff)')
 SHELL_META_RX = re.compile(r'[;&|<>`$()\n\\]')
 WRAPPER = 'tool_call'
+# Names that say content comes in, even when they also carry an outbound word (webhook_ingest).
+INBOUND_WORDS = {'ingest', 'receive', 'received', 'inbound', 'incoming', 'read', 'get', 'list', 'fetch'}
 
 
 def tool_base(tool: str) -> str:
@@ -337,7 +339,7 @@ def untrusted_source(tool: str, args: dict) -> str | None:
         return 'terminal_fetch' if TERMINAL_UNTRUSTED_RX.search(command_text(tool, args)) else None
     if base == 'execute_code':
         return 'code_fetch' if CODE_UNTRUSTED_RX.search(command_text(tool, args)) else None
-    if is_outbound(tool) and not is_browserish(tool):
+    if is_outbound(tool) and not is_browserish(tool) and not (_parts(base) & INBOUND_WORDS):
         return None
     match = UNTRUSTED_RX.search(tool)
     if not match:

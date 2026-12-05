@@ -57,7 +57,7 @@ def test_register_declares_context_hook_gates_and_read_only_command(tmp_path, mo
     assert manifest['provides_tools'] == []
     assert manifest['provides_hooks'] == list(ctx.hooks) == [
         'pre_llm_call', 'pre_tool_call', 'post_tool_call', 'subagent_start', 'on_kanban_worker_spawned',
-        'on_session_end']
+        'on_session_end', 'on_session_finalize', 'on_session_reset', 'on_session_delete']
     assert len(ctx.hooks['pre_tool_call']) == 2  # gate (block/approve) and redactor (modify)
     assert manifest['config_schema']['enforcement']['default'] == 'log'
     assert list(ctx.commands) == ['doctrine']
