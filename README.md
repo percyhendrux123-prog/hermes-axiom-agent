@@ -198,18 +198,44 @@ parent's and its own default on every axis, so no child is broader than its
 parent, including grandchildren. A call outside scope is blocked with an Axioma
 STOP, a failure is added to the actor's count in `standing.json`, and the refusal
 is recorded. A delegation request asking for toolsets the parent's allow-list
-does not name is blocked. Subagent scopes and call counts are kept on disk too
-(`sessions/`, `counts.json`), so every plugin instance in the same Hermes home
-sees them. If binding a subagent ever fails, sessions the gate has not already
-seen get an allow-nothing scope until restart. A malformed or unreadable scope
-file, count file or kanban board blocks the call (fail closed).
+does not name is blocked. A malformed or unreadable scope file, count file,
+session store or kanban board blocks the call (fail closed).
+
+Who is calling, in order (positive evidence only):
+
+1. a subagent: its binding in `sessions/<hash>.json`, written once at
+   `subagent_start` and never replaced. A subagent with no binding is UNBOUND; it
+   never falls back to its parent worker's scope.
+2. a kanban worker: the board's `owner_admitted` event whose `session_id` is this
+   session and whose `db` is this home's `state.db`, for a card the board shows as
+   created. If the process also carries `HERMES_KANBAN_TASK`, it must name the
+   same card, else UNBOUND.
+3. the owner: a top-level, non-kanban session in Hermes's session store.
+
+Anything else is UNBOUND and may do nothing. A scope expires 7 days after it was
+bound (UNBOUND from then on). The owner and UNBOUND sessions keep no quota row.
+
+Scoped defaults allow reads, `write_file`, `patch`, todos, `tool_call`,
+delegation and kanban records; they do not include `terminal`, `execute_code` or
+`process_manage`. Scoped writes must land in a work folder
+(`HERMES_KANBAN_WORKSPACE` or `<home>/cache/scratch`), else
+`WRITE_OUTSIDE_WORK_ROOT`, and may never touch policy state: the `axiom/` folders,
+`config.yaml`, `plugins/`, `state.db` and `kanban.db` (`CONTROL_PLANE`). Paths are
+resolved the way Hermes's file tools resolve them. A work folder that contains
+policy state is a configuration error (fail closed).
+
+Shared and profile state: bindings, manifests, counts and standing live in the
+`axiom/` folder next to the shared `kanban.db` (the Hermes root), so every profile
+home reads the same ones. Bindings written by an earlier version into a profile's
+own `axiom/sessions/` are not read; those subagents are UNBOUND until rebound (start
+them again).
 
 Defaults can be changed in `<HERMES_HOME>/axiom/scopes.json`:
 
 ```json
 {
-  "subagent":      {"allowed_tools": ["*"], "max_standing_level": "L1", "can_send_external": false, "max_tool_calls": 25},
-  "kanban_worker": {"allowed_tools": ["*"], "max_standing_level": "L1", "can_send_external": false, "max_tool_calls": 25},
+  "subagent":      {"allowed_tools": ["read_file", "write_file", "patch"], "max_standing_level": "L1", "can_send_external": false, "max_tool_calls": 25},
+  "kanban_worker": {"allowed_tools": ["read_file", "write_file", "patch"], "max_standing_level": "L1", "can_send_external": false, "max_tool_calls": 25},
   "profiles":      {"writer": {"allowed_tools": ["read_file", "write_file"], "max_tool_calls": 200}}
 }
 ```
@@ -265,9 +291,12 @@ All under `<HERMES_HOME>/axiom/`, files 0600, one JSON object per line:
 - `sessions/<hash>.json` and `counts-log.json` / `counts-enforce.json`: bound
   subagent scopes (written once, never replaced) and per-scope call counts. Log
   and enforce count separately, so a day of logging does not start enforcement
-  pre-spent. A count file holds 4,096 scopes; when full, scopes idle for 7 days
-  are pruned, and if it is still full the gate fails closed rather than reset a
-  live quota. A `tool_call` batch is charged one call plus one per inner call.
+  pre-spent. Each entry is `[count, first charge]`. A count file holds 4,096
+  scopes; when full, only expired scopes (first charge over 7 days ago) are
+  pruned, and if it is still full the gate fails closed rather than reset a live
+  quota. A `tool_call` batch is charged one call plus one per inner call. All lock
+  waits in one hook callback share a 3-second budget; past it the call fails
+  closed.
 - These files live next to the shared `kanban.db` (the Hermes root), so every
   profile home reads the same bindings and counts.
 
@@ -279,17 +308,18 @@ Session ids are stored only as a 12-character hash prefix.
   host dies (fail open on the host side). The gates catch their own errors and
   fail closed, but they cannot act if Hermes never calls them, including in
   Hermes's safe-worker mode, which disables plugin hooks.
-- **Who is calling.** Identity comes from positive evidence only: a binding written
-  at `subagent_start`, a kanban task (`HERMES_KANBAN_TASK` or the board's
-  `owner_admitted` event for a card the board shows as created), or a top-level,
-  non-kanban session in Hermes's session store (the owner). Anything else is
-  UNBOUND and allowed nothing. `subagent_start` is an observer hook: a failed bind
-  cannot stop the child from starting, but its calls are then refused.
+- **Who is calling.** Identity comes from positive evidence only (see Article I).
+  `HERMES_KANBAN_TASK` alone is ambient process state and never grants a scope.
+  `subagent_start` is an observer hook: a failed bind cannot stop the child from
+  starting, but its calls are then refused.
 - **Confinement is not isolation.** Scoped sessions are refused calls that name
   the governance files, Hermes config, plugins, `kanban.db` or `state.db`. That is
   a string check on tool arguments inside one user account, not process or
   filesystem isolation: a program a scoped session may run could still reach those
-  files by other means. Article I confinement is ADVISED on that point.
+  files by other means. Scoped defaults leave out `terminal`, `execute_code` and
+  `process_manage` for that reason; an owner who adds them back in `scopes.json`
+  widens what a scoped session can reach. Article I confinement is ADVISED on
+  that point.
 - **Browser actions.** Browser, computer-use and URL-attach tools are untrusted
   reads and also EXTERNAL actions: scanned for secrets as outbound, held in a
   tainted turn, and refused to scopes that cannot send externally.
@@ -304,8 +334,11 @@ Session ids are stored only as a 12-character hash prefix.
   default. The failure is recorded.
 - **Unknown tools.** Every call is classified by its effect: READ, WRITE, EXTERNAL
   or MONEY. A tool not recognised as a read or local write is EXTERNAL (level L2),
-  and a name with a payment word is MONEY (L3). A malformed `tool_call` wrapper is
-  judged as an unknown, EXTERNAL call.
+  and a name with a payment word is MONEY (L3). `todo` / `todo_list` and
+  `cronjob` / `cronjob_manage` are judged by their arguments (list reads; pause,
+  remove, cancel are local writes; create, update, run are EXTERNAL). A
+  `tool_call` wrapper is parsed the way Hermes parses it; a malformed one is
+  blocked for every session.
 - **Detection.** Pattern detection misses secrets with no known shape and no
   keyword nearby, and can flag look-alikes. Use `protected_patterns.txt` for
   owner-specific values.
@@ -316,7 +349,9 @@ Session ids are stored only as a 12-character hash prefix.
 - **Card and SSN look-alikes.** A bare digit run counts as a card number only with
   card context nearby, a card-style grouping or a card field name, plus a real
   issuer prefix, length and Luhn check; a dashed SSN shape needs SSN context or
-  field. 40-character git object ids are not treated as secrets. Seeded benign
+  field. A 40-character hex value is treated as a git object id only under a git
+  field name or nearby git word and no credential word; under an `api_key` style
+  field or next to `token`, `password` or similar it is a secret. Seeded benign
   fixtures (ticket ids, inventory ids, changelog SHAs, 1,000 each) produce no hits
   in the tests.
 - **Hot install.** Restart Hermes after enabling this plugin. On a long-running
@@ -325,6 +360,9 @@ Session ids are stored only as a 12-character hash prefix.
   did not reach the gate (observed 2026-12-05, log-only). The same flow passes
   through Hermes's real hook dispatch in a fresh process; see
   `tests/hermes_runtime_check.py`.
+- **Patches.** A V4A patch is redacted only in its added lines. A secret in a
+  context or removed line cannot be rewritten without breaking the patch, so the
+  call is blocked (`UNSAFE_PATCH_REDACTION`).
 
 ## What it will not do
 

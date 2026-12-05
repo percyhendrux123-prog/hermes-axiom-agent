@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A877r2 review fixes. Article I: a kanban worker is named only by the board's `owner_admitted` row for this session in this home's `state.db`; ambient `HERMES_KANBAN_TASK` must match it and never grants scope; a subagent with no binding is UNBOUND. Scoped defaults drop `terminal`, `execute_code`, `process_manage`; scoped writes must land in a work folder and never in policy state. `todo` and `cronjob` judged by action; `tool_call` parsed like the host, malformed wrappers blocked. Scopes expire after 7 days; quotas prune only expired scopes; no quota row for owner or UNBOUND; 3-second lock budget per callback.
+- Article IX: V4A patches redacted only in added lines, else blocked (`UNSAFE_PATCH_REDACTION`); 40-hex git ids exempt only in git context with no credential word; a token-shaped value under a credential-named field is a secret.
+- Native-host check: 23 checks under isolation off and host, including real `write_file` / `patch` execution (approve once writes redacted, deny and unattended never run, V4A redacted or blocked), a board-admitted worker and its unbound child, and proof that host mode runs the gates in the plugin host. Setup now seeds config before Hermes starts.
+
 - Labels rise only on evidence (H73): LOADED / TESTED (gate + named test) / ENFORCED (TESTED + a live BLOCK/HOLD on record). Advisors, nudges and recorders read LOADED at most. Replaces LOG-ONLY and the install-state ENFORCED.
 - A877r review fixes. Article I: identity from positive evidence only (binding, kanban task with a board `created` record, or a top-level session in Hermes's store); everything else UNBOUND. Bindings, manifests, counts and standing live next to the shared `kanban.db`, written once and never replaced. Scoped sessions may not touch governance files, config or plugins (string check, ADVISED as confinement). Calls are classified by effect (READ / WRITE / EXTERNAL / MONEY); unknown means EXTERNAL.
 - Article II: taint never evicted (saturates, fails closed); session finalize/reset/delete hooks clear a closed session. `read_email` style tools count as reads and taint; `webhook_ingest` is inbound.
