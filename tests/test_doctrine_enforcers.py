@@ -796,3 +796,96 @@ def test_counts_file_is_bounded_and_fails_closed_when_malformed(home, monkeypatc
     key = 'session:' + sha256('c1')[:32]
     counts.write_text(json.dumps({key: 'many'}))
     assert enforcer.gate('read_file', {'path': 'a'}, session_id='c1', turn_id='t')['action'] == 'block'
+
+
+# ----------------------------------------------------------------------------- A877r follow-ups
+def test_benign_fixture_rates_stay_near_zero():
+    """A877r found ticket ids hitting PAN, dashed inventory ids hitting SSN and changelog SHAs hitting
+    the generic secret rule. 1000 seeded benign samples of each must now stay (near) clean."""
+    import random
+    rng = random.Random(877)
+    def luhn_fix(body):
+        total = 0
+        for index, ch in enumerate(reversed(body + '0')):
+            d = int(ch)
+            if index % 2:
+                d = d * 2 - 9 if d > 4 else d * 2
+            total += d
+        return body + str((10 - total % 10) % 10)
+    tickets = [f'ticket {luhn_fix("4" + "".join(rng.choice("0123456789") for _ in range(14)))} closed'
+               for _ in range(1000)]
+    inventory = [f'sku {rng.randint(100, 899)}-{rng.randint(10, 99)}-{rng.randint(1000, 9999)} restocked'
+                 for _ in range(1000)]
+    shas = [f'auth fix: {"".join(rng.choice("0123456789abcdef") for _ in range(40))}' for _ in range(1000)]
+    assert sum('PAN' in rules(t) for t in tickets) == 0
+    assert sum('SSN' in rules(t) for t in inventory) == 0
+    assert sum('GENERIC_SECRET' in rules(t) for t in shas) == 0
+    # The same shapes with context are still caught.
+    assert rules('card ' + tickets[0].split()[1]) == ['PAN']
+    assert rules('ssn ' + inventory[0].split()[1]) == ['SSN']
+    assert [f.rule for f in scan_args({'card_number': tickets[0].split()[1]})] == ['PAN']
+    assert [f.rule for f in scan_args({'tax_id': inventory[0].split()[1]})] == ['SSN']
+    assert [f.rule for f in scan_args({'n': 4111111111111111, 'card': 4111111111111111})] == ['PAN']
+
+
+def test_secret_in_a_key_is_found_and_redacted():
+    found = scan_args({FAKE['OPENAI_KEY']: 'v'})
+    assert [f.rule for f in found] == ['OPENAI_KEY']
+    redacted, _ = redact_args({FAKE['OPENAI_KEY']: 'v'})
+    assert list(redacted) == ['[REDACTED:ARTICLE_IX:OPENAI_KEY]']
+
+
+def test_wrapped_batches_are_charged_per_inner_call(home):
+    enforcer = make(home)
+    enforcer.subagent_start(parent_session_id='o', child_session_id='kid')
+    batch = {'calls': [{'name': 'read_file', 'arguments': {'path': 'a'}}] * 3}
+    for _ in range(6):
+        assert enforcer.gate('tool_call', batch, session_id='kid', turn_id='t') is None   # 4 per batch
+    capped = enforcer.gate('tool_call', batch, session_id='kid', turn_id='t')
+    assert capped['action'] == 'block' and 'MAX_TOOL_CALLS' in records(home, 'refusals.jsonl')[-1]['rule']
+    # Log mode keeps its own count, so a day of logging never starts enforcement pre-spent.
+    log = make(home, 'log')
+    log.gate('read_file', {'path': 'a'}, session_id='kid', turn_id='t')
+    assert (home / 'axiom' / 'counts-log.json').exists()
+    assert json.loads((home / 'axiom' / 'counts-enforce.json').read_text())
+
+
+def test_wrapped_and_patched_internal_writes_are_redacted(home):
+    enforcer = make(home)
+    secret = FAKE['ANTHROPIC_KEY']
+    wrapped = {'calls': [{'name': 'read_file', 'arguments': {'path': 'x'}},
+                         {'name': 'kanban_comment', 'arguments': {'task_id': 't_1', 'body': f'k {secret}'}}]}
+    result = enforcer.redactor('tool_call', wrapped, session_id='s')
+    assert result['action'] == 'modify'
+    calls = result['args']['calls']
+    assert calls[0] == wrapped['calls'][0] and secret not in json.dumps(calls)
+    v4a = '*** Begin Patch\n*** Update File: notes/HANDOFF.md\n+key ' + secret + '\n*** End Patch'
+    patched = enforcer.redactor('patch', {'mode': 'patch', 'patch': v4a})
+    assert patched['action'] == 'modify' and secret not in json.dumps(patched)
+    # A patch whose destination cannot be read is redacted rather than skipped.
+    assert enforcer.redactor('patch', {'patch': 'no headers ' + secret})['action'] == 'modify'
+    assert enforcer.redactor('tool_call', {'calls': [{'name': 'read_file', 'arguments': {}}]}) is None
+
+
+def test_closed_sessions_drop_their_taint(home):
+    enforcer = make(home)
+    enforcer.gate('web_search', {'query': 'x'}, session_id='s', turn_id='')
+    assert enforcer.gate('write_file', {'path': 'a', 'content': 'b'}, session_id='s', turn_id='t2')['action'] == \
+        'approve'
+    enforcer.session_closed(session_id='s')
+    assert enforcer.gate('write_file', {'path': 'a', 'content': 'b'}, session_id='s', turn_id='t3') is None
+
+
+def test_profiles_share_one_root_next_to_the_board(tmp_path):
+    root = tmp_path / 'root'
+    root.mkdir()
+    kanban_board(root / 'kanban.db', [])
+    writer = root / 'profiles' / 'writer'
+    session_store(root)
+    session_store(writer)
+    first = Enforcer(Ctx(enforcement='enforce'), lambda: root, env={})
+    second = Enforcer(Ctx(enforcement='enforce'), lambda: writer, env={})
+    first.subagent_start(parent_session_id='o', child_session_id='kid')
+    assert (root / 'axiom' / 'sessions').is_dir() and not (writer / 'axiom' / 'sessions').exists()
+    assert second.gate('send_message', {'text': 'x'}, session_id='kid', turn_id='t')['action'] == 'block'
+    assert second.gate('read_file', {'path': 'x'}, session_id='kid', turn_id='t') is None
