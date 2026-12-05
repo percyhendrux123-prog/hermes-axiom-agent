@@ -27,9 +27,13 @@ redact and change nothing until the owner sets `enforcement: enforce`.
 | VIII | Messages follow the owner's rules | hermes-gatekeeper | separate plugin |
 | IX | Secrets stay secret | this plugin | `pre_tool_call` block (outbound) and `modify` redaction (internal records) |
 
-Nine of nine read ENFORCED only when this plugin runs with `enforcement: enforce`
-**and** standing, tripwire, handydandy, hermes-gatekeeper (or hermes-axioma) are
-loaded and enabled. What each gate does not cover is listed under
+A label says only what it proves: LOADED (an enforcer is on; nothing proven),
+TESTED (this plugin's gate runs in `enforcement: enforce` and its named test,
+`tests/test_doctrine_enforcers.py`, ships with it) or ENFORCED (TESTED plus a
+real BLOCK or HOLD for that article in `<HERMES_HOME>/axiom/refusals.jsonl`).
+Loading another plugin never reads above LOADED: hermes-axioma is an advisor,
+handydandy a nudge and tripwire a recorder that fails open, by their own
+manifests. What each gate does not cover is listed under
 [Limits](#limits-advised-not-enforced); those parts are ADVISED, not ENFORCED.
 
 [Read the complete doctrine](DOCTRINE.md). The root copy and the shipped
@@ -62,25 +66,24 @@ Example on a fresh install (default log-only mode, no other enforcer plugins loa
 
 ```text
 No. | Article | Enforcer(s) | State
-I | The chain of command | hermes-axiom-agent | LOG-ONLY (hermes-axiom-agent)
-II | The instruction boundary | hermes-axiom-agent | LOG-ONLY (hermes-axiom-agent)
+I | The chain of command | hermes-axiom-agent | LOADED (axiom-agent: log-only)
+II | The instruction boundary | hermes-axiom-agent | LOADED (axiom-agent: log-only)
 III | The gate | hermes-axioma, hermes-gatekeeper | ADVISED
 IV | Proof over claims | standing | ADVISED
 V | Trust is earned | standing | ADVISED
 VI | Every refusal is recorded | tripwire | ADVISED
 VII | Work is handed off, not dropped | handydandy | ADVISED
 VIII | Messages follow the owner's rules | hermes-gatekeeper | ADVISED
-IX | Secrets stay secret | hermes-axiom-agent | LOG-ONLY (hermes-axiom-agent)
-ENFORCED = enforcer on (I, II, IX: this plugin, enforce mode); not verified coverage.
-0 of 9 enforced on this install
+IX | Secrets stay secret | hermes-axiom-agent | LOADED (axiom-agent: log-only)
+LOADED=on, unproven; TESTED=gate+named test; ENFORCED=TESTED+live refusal.
+0 enforced, 0 tested, 3 loaded, 6 advised of 9; 0 of 9 enforced on this install
 ```
 
-For articles III to VIII, `ENFORCED` is an install-state label, **not a security
-claim**: it does not verify another plugin's settings, health, scope, version or
-whether any particular action would be stopped. Article III counts once when
-either enforcer is loaded; both names appear when both are loaded. For articles
-I, II and IX the label follows this plugin's own `enforcement` setting:
-`ENFORCED` (enforce), `LOG-ONLY` (log: recorded, never blocked) or `ADVISED`
+For articles III to VIII the label is LOADED at most: it reports install state
+and the plugin's own role (advisor, nudge, recorder), **not a security claim**.
+Article III lists both names when both are loaded. For articles I, II and IX the
+label follows this plugin's own `enforcement` setting and its evidence: LOADED
+(log: recorded, never blocked), TESTED or ENFORCED (enforce; see above) or ADVISED
 (off). Unknown runtime state for other plugins is treated as ADVISED. A malformed
 `enforcement` value is treated as enforce, and the report says so.
 

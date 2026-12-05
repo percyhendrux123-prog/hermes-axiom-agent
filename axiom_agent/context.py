@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from . import files
-from .doctrine import COMPACT_CAP, FULL_CAP, FOOTER, Doctrine, article_state, compact_context
+from .doctrine import COMPACT_CAP, FULL_CAP, FOOTER, Doctrine, article_state, compact_context, live_refusals
 
 
 OWNER_CAP = 800
@@ -35,12 +35,13 @@ def owner_additions(home: Path, cap: int | None = None) -> str:
 
 
 def build_context(doctrine: Doctrine, active: set[str], home: Path, form: str, builtin: str | None = None) -> str:
+    refused = live_refusals(home) if builtin == 'enforce' else set()
     if form == 'full':
-        states = '\n'.join(f'{article.number}: {article_state(article, active, builtin)}'
+        states = '\n'.join(f'{article.number}: {article_state(article, active, builtin, refused)}'
                            for article in doctrine.articles)
         base = doctrine.text + '\nInstall state:\n' + states + '\n' + FOOTER
         cap = FULL_CAP
     else:
-        base, cap = compact_context(doctrine, active, builtin), COMPACT_CAP
+        base, cap = compact_context(doctrine, active, builtin, refused), COMPACT_CAP
     base = capped(base, cap, '\n[Doctrine truncated; /doctrine show for full text.]')
     return base + owner_additions(home, cap=OWNER_CAP)

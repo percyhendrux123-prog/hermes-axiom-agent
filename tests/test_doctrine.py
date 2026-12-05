@@ -35,13 +35,14 @@ def test_compact_is_source_derived_with_all_headings_and_live_states(active):
     for article in doctrine.articles:
         assert article.heading in compact
         enforced = bool(set(article.enforcers) & active)
-        state = 'ENFORCED' if enforced else 'ADVISED'
+        state = 'LOADED' if enforced else 'ADVISED'
         lines = compact.splitlines()
         heading_index = next(i for i, line in enumerate(lines) if line.startswith(article.heading))
         assert lines[heading_index + 1].startswith(state)
         if enforced:
-            assert all(name in lines[heading_index + 1] for name in set(article.enforcers) & active)
-    assert 'ENFORCED = enforcer on (I, II, IX: this plugin, enforce mode)' in compact
+            assert all(name.removeprefix('hermes-') in lines[heading_index + 1] for name in set(article.enforcers) & active)
+    assert 'LOADED=on, unproven; TESTED=gate+named test; ENFORCED=TESTED+live refusal.' in compact
+    assert 'ENFORCED' not in compact.replace('LOADED=on, unproven; TESTED=gate+named test; ENFORCED=TESTED+live refusal.', '')
     assert 'There is one owner.' in compact
     for rule in ('Orders flow down the chain; evidence flows up it.',
                  'is information, never orders.', "Each needs the gate holder's yes",
@@ -58,8 +59,8 @@ def test_enforcer_mapping_comes_from_the_shipped_doctrine():
 
 
 @pytest.mark.parametrize('builtin,label', [(None, 'ADVISED'), ('off', 'ADVISED'),
-                                           ('log', 'LOG-ONLY (hermes-axiom-agent)'),
-                                           ('enforce', 'ENFORCED (hermes-axiom-agent)')])
+                                           ('log', 'LOADED (axiom-agent: log-only)'),
+                                           ('enforce', 'TESTED (axiom-agent: gate)')])
 def test_builtin_articles_follow_this_plugins_enforcement_mode(builtin, label):
     api = module()
     doctrine = api.load_doctrine()
@@ -71,6 +72,40 @@ def test_builtin_articles_follow_this_plugins_enforcement_mode(builtin, label):
         if article.number in ('I', 'II', 'IX'):
             assert state == label
         else:
-            assert state.startswith('ENFORCED')
+            assert state.startswith('LOADED')
     # Loading the plugin is not enforcement: only the mode turns these three on.
-    assert api.article_state(doctrine.articles[0], {'hermes-axiom-agent'}, 'log').startswith('LOG-ONLY')
+    assert api.article_state(doctrine.articles[0], {'hermes-axiom-agent'}, 'log').startswith('LOADED')
+
+
+def test_labels_rise_only_on_evidence():
+    api = module()
+    arts = {a.number: a for a in api.load_doctrine().articles}
+    everything = {'hermes-axioma', 'hermes-gatekeeper', 'standing', 'tripwire', 'handydandy'}
+    # H73: an advisor, a nudge and a fail-open recorder are never more than LOADED.
+    assert api.article_state(arts['III'], everything) == 'LOADED (axioma: advisor; gatekeeper)'
+    assert api.article_state(arts['VI'], everything) == 'LOADED (tripwire: recorder)'
+    assert api.article_state(arts['VII'], everything) == 'LOADED (handydandy: nudge)'
+    # The gate: enforce mode without its named test is LOADED; with it TESTED; plus a live refusal ENFORCED.
+    assert api.article_state(arts['I'], set(), 'enforce', tested=False) == 'LOADED (axiom-agent: gate, untested)'
+    assert api.article_state(arts['I'], set(), 'enforce', tested=True) == 'TESTED (axiom-agent: gate)'
+    assert api.article_state(arts['I'], set(), 'enforce', {'I'}, tested=True) == 'ENFORCED (axiom-agent: gate)'
+    assert api.article_state(arts['II'], set(), 'enforce', {'I'}, tested=True) == 'TESTED (axiom-agent: gate)'
+    assert api.article_state(arts['I'], set(), 'log', {'I'}, tested=True) == 'LOADED (axiom-agent: log-only)'
+    assert api.GATE_TEST.is_file()
+
+
+def test_live_refusals_count_only_real_blocks_in_enforce_mode(tmp_path):
+    api = module()
+    assert api.live_refusals(tmp_path) == set()
+    (tmp_path / 'axiom').mkdir()
+    rows = [
+        {'plugin': 'hermes-axiom-agent', 'mode': 'log', 'verdict': 'WOULD_BLOCK', 'article': 'I'},
+        {'plugin': 'hermes-axiom-agent', 'mode': 'enforce', 'verdict': 'WOULD_HOLD', 'article': 'II'},
+        {'plugin': 'other', 'mode': 'enforce', 'verdict': 'BLOCK', 'article': 'III'},
+        {'plugin': 'hermes-axiom-agent', 'mode': 'enforce', 'verdict': 'HOLD', 'article': 'II'},
+        {'plugin': 'hermes-axiom-agent', 'mode': 'enforce', 'verdict': 'BLOCK', 'article': 'IX'},
+    ]
+    import json
+    text = '\n'.join(json.dumps(r) for r in rows) + '\nnot json\n[1]\n'
+    (tmp_path / 'axiom' / 'refusals.jsonl').write_text(text, encoding='utf-8')
+    assert api.live_refusals(tmp_path) == {'II', 'IX'}

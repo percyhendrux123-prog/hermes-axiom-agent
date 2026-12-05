@@ -91,9 +91,10 @@ def test_canonical_home_is_dynamic_and_not_an_environment_guess(tmp_path, monkey
 def test_public_runtime_state_is_refreshed_for_each_turn(tmp_path, monkeypatch):
     ctx = load_plugin(monkeypatch, lambda: tmp_path)
     assert 'ENFORCED (' not in hook(ctx, 'pre_llm_call')()['context']
-    assert 'LOG-ONLY (hermes-axiom-agent)' in hook(ctx, 'pre_llm_call')()['context']
+    assert 'LOADED (axiom-agent: log-only)' in hook(ctx, 'pre_llm_call')()['context']
     ctx.active.add('hermes-standing')
-    assert ctx.commands['doctrine']('').endswith('2 of 9 enforced on this install')
-    assert 'ENFORCED (standing)' in hook(ctx, 'pre_llm_call')()['context']
+    assert ctx.commands['doctrine']('').endswith('0 of 9 enforced on this install')
+    assert '5 loaded' in ctx.commands['doctrine']('')
+    assert 'LOADED (standing)' in hook(ctx, 'pre_llm_call')()['context']
     ctx.active.clear()
     assert ctx.commands['doctrine']('').endswith('0 of 9 enforced on this install')

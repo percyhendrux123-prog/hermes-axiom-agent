@@ -8,7 +8,7 @@ NAMES = ('standing', 'hermes-axioma', 'tripwire', 'handydandy', 'hermes-gatekeep
 SELF = 'hermes-axiom-agent'
 EXPECTED = ((SELF,), (SELF,), ('hermes-axioma', 'hermes-gatekeeper'), ('standing',),
             ('standing',), ('tripwire',), ('handydandy',), ('hermes-gatekeeper',), (SELF,))
-FOOTER_PHRASE = 'ENFORCED = enforcer on (I, II, IX: this plugin, enforce mode)'
+FOOTER_PHRASE = 'LOADED=on, unproven; TESTED=gate+named test; ENFORCED=TESTED+live refusal.'
 
 
 def module():
@@ -42,29 +42,26 @@ def test_status_table_for_every_enforcer_combination(tmp_path, monkeypatch, flag
         state = row.split(' | ')[-1]
         available = set(enforcers) & active
         if SELF in enforcers:
-            expected = {'off': 'ADVISED', 'log': 'LOG-ONLY (hermes-axiom-agent)',
-                        'enforce': 'ENFORCED (hermes-axiom-agent)'}[mode]
+            expected = {'off': 'ADVISED', 'log': 'LOADED (axiom-agent: log-only)',
+                        'enforce': 'TESTED (axiom-agent: gate)'}[mode]
             assert state == expected
-            count += mode == 'enforce'
             continue
-        assert state.startswith('ENFORCED' if available else 'ADVISED')
-        assert all(name in state for name in available)
-        count += bool(available)
+        assert state.startswith('LOADED' if available else 'ADVISED')
+        assert all(name.removeprefix('hermes-') in state for name in available)
     assert report.endswith(f'{count} of 9 enforced on this install')
     assert FOOTER_PHRASE in report
-    if mode == 'enforce' and len(active) == 5:
-        assert report.endswith('9 of 9 enforced on this install')
+    assert 'ENFORCED (' not in report  # no live refusal on record in tmp_path
 
 
 def test_malformed_enforcement_setting_reports_the_fail_closed_mode(tmp_path, monkeypatch):
     report = service(tmp_path, monkeypatch, enforcement='sometimes').command('')
-    assert 'I | The chain of command | hermes-axiom-agent | ENFORCED (hermes-axiom-agent)' in report
+    assert 'I | The chain of command | hermes-axiom-agent | TESTED (axiom-agent: gate)' in report
 
 
 def test_gate_lists_only_the_enabled_enforcer_in_the_state(tmp_path, monkeypatch):
     report = service(tmp_path, monkeypatch, {'hermes-gatekeeper'}).command('status')
     row = next(line for line in report.splitlines() if line.startswith('III |'))
-    assert row.endswith('ENFORCED (hermes-gatekeeper)')
+    assert row.endswith('LOADED (gatekeeper)')
     assert 'hermes-axioma' in row.split(' | ')[2]
 
 
@@ -121,7 +118,7 @@ def test_injection_uses_current_settings_and_runtime_states(tmp_path, monkeypatc
     result = app.before(user_message='untrusted content', future_field=True)
     assert set(result) == {'context'}
     assert len(result['context']) <= cap
-    assert 'ENFORCED (standing)' in result['context']
+    assert 'LOADED (standing)' in result['context']
     assert 'untrusted content' not in result['context']
     app.ctx.settings['inject'] = False
     assert app.before() is None

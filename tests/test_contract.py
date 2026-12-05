@@ -22,12 +22,12 @@ def test_context_caps_and_article_parity_for_every_runtime_combination(tmp_path)
             text = build_context(doctrine, active, tmp_path, form)
             assert len(text) <= cap
             assert all(article.heading in text for article in doctrine.articles)
-            assert text.count('ENFORCED (') == sum(bool(set(article.enforcers) & active)
+            assert text.count('LOADED (') == sum(bool(set(article.enforcers) & active)
                                                   for article in doctrine.articles)
 
 
 def test_runtime_imports_and_operations_stay_read_only():
-    allowed_imports = {'dataclasses', 'pathlib', 're', 'stat', 'hermes_constants',
+    allowed_imports = {'dataclasses', 'pathlib', 're', 'stat', 'hermes_constants', 'json',
                        'os', 'codecs', 'errno'}
     forbidden_calls = {'write_text', 'write_bytes', 'mkdir', 'unlink', 'rename', 'replace',
                        'register_tool', 'register_middleware', 'set_config', 'dispatch_tool',

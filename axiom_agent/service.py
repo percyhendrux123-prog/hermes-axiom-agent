@@ -1,6 +1,6 @@
 """The read-only /doctrine command and context callback."""
 from .context import build_context, owner_additions
-from .doctrine import FOOTER, article_state, load_doctrine
+from .doctrine import FOOTER, article_state, live_refusals, load_doctrine
 from .enforce.common import resolve_mode
 from .state import read_states
 
@@ -46,14 +46,16 @@ class DoctrineService:
         active = {name for name, state in states.items() if state.enabled is True}
         if args == ['status']:
             rows = ['No. | Article | Enforcer(s) | State']
-            count = 0
             builtin = resolve_mode(self.ctx)
+            refused = live_refusals(self.home()) if builtin == 'enforce' else set()
+            counts = dict.fromkeys(('ENFORCED', 'TESTED', 'LOADED', 'ADVISED'), 0)
             for article in self.doctrine.articles:
                 names = ', '.join(article.enforcers) or 'none (doctrine only)'
-                state = article_state(article, active, builtin)
-                count += state.startswith('ENFORCED')
+                state = article_state(article, active, builtin, refused)
+                counts[state.split(' ', 1)[0]] += 1
                 rows.append(f'{article.number} | {article.title} | {names} | {state}')
-            rows.extend((FOOTER, f'{count} of 9 enforced on this install'))
+            rows.extend((FOOTER, ', '.join(f'{n} {k.lower()}' for k, n in counts.items())
+                         + f" of 9; {counts['ENFORCED']} of 9 enforced on this install"))
         else:
             rows = ['Plugin | Installed | Enabled']
             for name, state in states.items():
