@@ -217,7 +217,12 @@ bound (UNBOUND from then on). The owner and UNBOUND sessions keep no quota row.
 
 Scoped defaults allow reads, `write_file`, `patch`, todos, `tool_call`,
 delegation and kanban records; they do not include `terminal`, `execute_code` or
-`process_manage`. Scoped writes must land in a work folder
+`process_manage`. A scope that omits `allowed_tools` inherits these defaults, never
+`*`. Any pattern in `scopes.json` that matches `terminal`, `execute_code` or
+`process_manage` must also set `"allow_execution": true`, else the config is an
+error (fail closed). Tool names are matched exactly: `mcp__x__send` is not
+`send`, and `todo`, `cronjob`, `process` are read as `todo_list`,
+`cronjob_manage`, `process_manage`. Scoped writes must land in a work folder
 (`HERMES_KANBAN_WORKSPACE` or `<home>/cache/scratch`), else
 `WRITE_OUTSIDE_WORK_ROOT`, and may never touch policy state: the `axiom/` folders,
 `config.yaml`, `plugins/`, `state.db` and `kanban.db` (`CONTROL_PLANE`). Paths are
@@ -286,6 +291,9 @@ All under `<HERMES_HOME>/axiom/`, files 0600, one JSON object per line:
   `actor` (`owner`, `worker:subagent:<id>`, `worker:kanban:<task>`), a hashed
   `session`, `mode`, and `snippet_sha256` or `sources` where relevant.
 - `ledger.jsonl`: `TAINT`, `SCOPE_BIND`, `REDACT`, `WOULD_REDACT`.
+- Records are appended with one unlocked `O_APPEND` write per line (capped at
+  16 KB). Another process holding the file cannot delay or change a decision; if
+  an append fails, the decision stands and a note goes to stderr.
 - `standing.json`: `actors.<actor>.failures` for Article I blocks.
 - `manifests/<task_id>.json`: the scope stored for each kanban card.
 - `sessions/<hash>.json` and `counts-log.json` / `counts-enforce.json`: bound
@@ -339,6 +347,10 @@ Session ids are stored only as a 12-character hash prefix.
   remove, cancel are local writes; create, update, run are EXTERNAL). A
   `tool_call` wrapper is parsed the way Hermes parses it; a malformed one is
   blocked for every session.
+- **Patch destinations.** A V4A patch is checked at every path the host could
+  touch: the union of Hermes's patch parser and its write pre-check headers, both
+  ends of a Move, and the directory entry (not its target) for Delete and Move. A
+  patch neither reading can parse is refused to scoped sessions.
 - **Detection.** Pattern detection misses secrets with no known shape and no
   keyword nearby, and can flag look-alikes. Use `protected_patterns.txt` for
   owner-specific values.
@@ -359,7 +371,9 @@ Session ids are stored only as a 12-character hash prefix.
   restart, the parent session's calls were gated but its subagent's tool calls
   did not reach the gate (observed 2026-12-05, log-only). The same flow passes
   through Hermes's real hook dispatch in a fresh process; see
-  `tests/hermes_runtime_check.py`.
+  `tests/hermes_runtime_check.py` (run all parts with `sh tests/run_native_checks.sh`:
+  owner, board-admitted worker, and audit-file contention in log and enforce
+  modes, each under isolation off and host).
 - **Patches.** A V4A patch is redacted only in its added lines. A secret in a
   context or removed line cannot be rewritten without breaking the patch, so the
   call is blocked (`UNSAFE_PATCH_REDACTION`).
