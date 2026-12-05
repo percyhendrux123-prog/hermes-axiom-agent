@@ -94,11 +94,16 @@ line per entry:
 
 Every writer (the approval hooks and the bridge) takes one exclusive file lock,
 re-verifies the whole chain, and only then appends; a short or failed write is
-rolled back before the lock is released. Before each write the pre-write size is
-recorded in `audit_chain.pending`; if the write cannot be confirmed or rolled
-back, that marker stays, every reader refuses the chain, and the next lock holder
-cuts the chain back to that size. An unconfirmed record is therefore never read
-as a decision. A write is refused, and nothing is
+rolled back before the lock is released. Before each write a marker
+(`audit_chain.pending`, published by rename so it is never torn) records the
+pre-write size and the record's SHA-256; the record's fsync is the commit point.
+Every reader and writer resolves a leftover marker under the lock first: a
+complete record matching the marker is kept, a torn or voided one is cut off,
+and anything else (corrupt marker, shorter chain, foreign bytes) is refused
+without truncating anything. If a failed write cannot be rolled back, a VOID
+marker makes every reader refuse until the cut succeeds; if even that cannot be
+written, the caller is told the outcome is uncertain and the chain decides. A
+record reported as failed is never later read as a decision. A write is refused, and nothing is
 recorded, when the input is invalid, the chain does not verify, or a state path
 is a symlink, not owned by you, or readable by group or others (the directory
 must be 0700-private, files 0600-private). A chain that does not verify is never

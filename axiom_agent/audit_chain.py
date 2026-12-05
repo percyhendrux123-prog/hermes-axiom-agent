@@ -46,6 +46,11 @@ class AuditError(Exception):
     """The chain could not be written or read safely; nothing was recorded."""
 
 
+class AuditUncertain(AuditError):
+    """A write failed and could not be rolled back or voided: the chain, as read under the
+    lock, is the only authority on whether the record exists."""
+
+
 @dataclass(frozen=True)
 class VerifyResult:
     ok: bool
@@ -203,7 +208,9 @@ def _no_constants(name):
 
 def _parse(line: bytes):
     try:
-        return json.loads(line.decode('ascii'), parse_constant=_no_constants)
+        # The schema has no floats; any float (including 1e999 -> inf) makes the line invalid.
+        return json.loads(line.decode('ascii'), parse_constant=_no_constants,
+                          parse_float=_no_constants)
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None
 
@@ -283,29 +290,20 @@ class Transaction:
             if read_all(fd) != self.data:
                 raise AuditError('chain changed outside the lock; refusing')
             size = len(self.data)
+            digest = hashlib.sha256(line).hexdigest()
             try:
-                _set_pending(self.dir_fd, str(size).encode('ascii'))
+                _publish_marker(self.dir_fd, b'PENDING', size, digest)
             except OSError as exc:
                 raise AuditError(f'could not mark the write ({exc.__class__.__name__}); nothing recorded') from None
             try:
                 write_all(fd, line)
-                os.fsync(fd)
+                os.fsync(fd)  # commit point
             except OSError as exc:
-                # Roll back so a failed commit can never be read as a record. If the rollback
-                # fails too, the pending marker stays and every reader refuses until the
-                # next lock holder rolls the chain back to `size`.
-                try:
-                    os.ftruncate(fd, size)
-                    os.fsync(fd)
-                    _set_pending(self.dir_fd, b'')
-                except OSError:
-                    pass
-                raise AuditError(f'write failed ({exc.__class__.__name__}); nothing recorded') from None
+                _undo(self.dir_fd, fd, size, digest, exc)
             try:
-                _set_pending(self.dir_fd, b'')
-            except OSError as exc:
-                raise AuditError(f'write not confirmed ({exc.__class__.__name__}); '
-                                 'it will be rolled back') from None
+                _clear_marker(self.dir_fd)
+            except OSError:
+                pass  # Committed; recovery keeps a complete line that matches a PENDING marker.
         finally:
             os.close(fd)
         self.data += line
@@ -313,43 +311,98 @@ class Transaction:
         return entry
 
 
-def _set_pending(dir_fd: int, value: bytes) -> None:
-    fd = open_private(dir_fd, PENDING_FILE, os.O_RDWR | os.O_CREAT)
+_MARKER = re.compile(rb'(PENDING|VOID) (\d{1,19}) ([0-9a-f]{64})\n\Z')
+
+
+def _publish_marker(dir_fd: int, state: bytes, size: int, digest: str) -> None:
+    """Write the marker under a temporary name, sync it, then rename it into place, so the
+    marker is either absent or complete; a torn marker can never be read."""
+    tmp = f'.pending.{os.getpid()}.{os.urandom(4).hex()}'
+    fd = open_private(dir_fd, tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     try:
-        os.ftruncate(fd, 0)
-        os.lseek(fd, 0, os.SEEK_SET)
-        write_all(fd, value)
+        try:
+            write_all(fd, b'%s %d %s\n' % (state, size, digest.encode('ascii')))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, PENDING_FILE, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    except OSError:
+        try:
+            os.unlink(tmp, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+
+
+def _clear_marker(dir_fd: int) -> None:
+    try:
+        os.unlink(PENDING_FILE, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    os.fsync(dir_fd)
+
+
+def _undo(dir_fd: int, fd: int, size: int, digest: str, exc: OSError):
+    """The record's write failed before its commit point. Cut it off; if that fails, publish
+    VOID so every lock holder cuts it off first; if even that fails, say so."""
+    name = exc.__class__.__name__
+    try:
+        os.ftruncate(fd, size)
         os.fsync(fd)
-    finally:
-        os.close(fd)
+    except OSError:
+        try:
+            _publish_marker(dir_fd, b'VOID', size, digest)
+        except OSError:
+            raise AuditUncertain(f'write failed ({name}) and could not be voided; outcome '
+                                 'uncertain, the chain is authoritative') from None
+        raise AuditError(f'write failed ({name}); nothing recorded (rollback pending)') from None
+    try:
+        _clear_marker(dir_fd)
+    except OSError:
+        pass  # PENDING with nothing after `size`: recovery just clears it.
+    raise AuditError(f'write failed ({name}); nothing recorded') from None
 
 
 def _recover(dir_fd: int) -> None:
-    """Undo a write that was not confirmed: cut the chain back to its size before it."""
-    fd = open_private(dir_fd, PENDING_FILE, os.O_RDONLY)
-    if fd is None:
-        return
+    """Resolve a marker left by an interrupted write, before anything reads the chain.
+    PENDING + one complete line matching the marker's hash: committed, keep it.
+    VOID, or a single torn line: cut the chain back to the marked size.
+    Anything else (corrupt marker, shorter chain, foreign bytes): refuse; truncate nothing."""
     try:
-        raw = read_all(fd)
-    finally:
-        os.close(fd)
-    if not raw:
-        return
-    if not raw.isdigit() or len(raw) > 19:
-        raise AuditError('pending-write marker is corrupt; refusing')
-    size = int(raw)
-    chain = open_private(dir_fd, CHAIN_FILE, os.O_WRONLY | os.O_CREAT)
-    try:
-        if os.fstat(chain).st_size < size:
-            raise AuditError('chain is shorter than before the pending write; refusing')
-        os.ftruncate(chain, size)
-        os.fsync(chain)
-        _set_pending(dir_fd, b'')
+        fd = open_private(dir_fd, PENDING_FILE, os.O_RDONLY)
+        if fd is None:
+            return
+        try:
+            raw = read_all(fd)
+        finally:
+            os.close(fd)
+        match = _MARKER.match(raw)
+        if not match:
+            raise AuditError('pending-write marker is corrupt; refusing')
+        state, size, digest = match.group(1), int(match.group(2)), match.group(3).decode('ascii')
+        chain = open_private(dir_fd, CHAIN_FILE, os.O_RDWR | os.O_CREAT)
+        try:
+            os.lseek(chain, 0, os.SEEK_SET)
+            data = read_all(chain)
+            if len(data) < size:
+                raise AuditError('chain is shorter than before the pending write; refusing')
+            tail = data[size:]
+            complete = tail.endswith(b'\n') and tail.count(b'\n') == 1
+            matches = complete and hashlib.sha256(tail).hexdigest() == digest
+            if tail and complete and not matches:
+                raise AuditError('bytes after the pending write are not the marked record; refusing')
+            if b'\n' in tail[:-1] or len(tail) > MAX_LINE:
+                raise AuditError('more than one record after the pending write; refusing')
+            if tail and (state == b'VOID' or not matches):
+                os.ftruncate(chain, size)
+                os.fsync(chain)
+        finally:
+            os.close(chain)
+        _clear_marker(dir_fd)
     except OSError as exc:
-        raise AuditError(f'unconfirmed write could not be rolled back ({exc.__class__.__name__}); '
+        raise AuditError(f'pending write could not be resolved ({exc.__class__.__name__}); '
                          'refusing') from None
-    finally:
-        os.close(chain)
 
 
 class AuditChain:

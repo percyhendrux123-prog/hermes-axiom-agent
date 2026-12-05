@@ -69,12 +69,17 @@ def test_writer_modules_use_stdlib_only_and_never_shell_out_or_delete():
                 assert node.module in allowed_imports, path.name
             elif isinstance(node, ast.Call):
                 name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, 'id', '')
-                if name == 'unlink':
+                if name in ('unlink', 'replace'):
                     unlinks.append((path.name, ast.unparse(node)))
                     continue
                 assert name not in forbidden_calls, (path.name, name)
-    # The one delete: the bridge removes its own temporary key name after publishing the key.
-    assert unlinks == [('bridge.py', 'os.unlink(tmp, dir_fd=dir_fd)')]
+    # The only deletes/renames: the chain's pending-write marker (atomic publish, cleanup of
+    # its temp name, clear after commit) and the bridge's temporary key name.
+    assert sorted(unlinks) == sorted([
+        ('audit_chain.py', 'os.replace(tmp, PENDING_FILE, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)'),
+        ('audit_chain.py', 'os.unlink(tmp, dir_fd=dir_fd)'),
+        ('audit_chain.py', 'os.unlink(PENDING_FILE, dir_fd=dir_fd)'),
+        ('bridge.py', 'os.unlink(tmp, dir_fd=dir_fd)')])
     # Only the bridge may open a network connection; the root module only registers.
     for path in (ROOT / '__init__.py', *(ROOT / 'axiom_agent' / name for name in WRITER_MODULES)):
         if path.name != 'bridge.py':

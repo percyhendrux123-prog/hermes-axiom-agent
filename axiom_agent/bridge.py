@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .audit_chain import (AuditChain, AuditError, canonical, entries_from, open_private,
+from .audit_chain import (AuditChain, AuditError, AuditUncertain, canonical, entries_from, open_private,
                           open_state_dir, read_all, verify_bytes, write_all)
 
 TTL_SECONDS = 15 * 60
@@ -212,6 +212,9 @@ class Bridge:
                         raise BridgeError('action already decided')
                 return tx.append(actor, 'bridge.decision', {'III': DECISIONS[decision]},
                                  f'action:{claims.action_id};payload:{claims.payload_hash}{marker}')
+        except AuditUncertain as exc:
+            raise BridgeError(f'decision outcome uncertain ({exc}); read decision_for() '
+                              'before acting') from None
         except AuditError as exc:
             raise BridgeError(f'decision not recorded ({exc}); treat as not approved') from None
 

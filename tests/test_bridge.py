@@ -518,20 +518,33 @@ def test_deeply_nested_callback_is_refused_and_recorded(tmp_path, monkeypatch):
 def test_rollback_failure_during_a_decision_is_never_read_as_approved(tmp_path, monkeypatch):
     from axiom_agent import audit_chain as ac
     b = make(tmp_path)
+    b.chain.append('owner', 'demo.seed', {'I': 'PASS'}, 'demo:seed')
     token, _ = b.issue('demo-1', PAYLOAD)
-
+    ino = os.stat(b.chain.path).st_ino
     for name in ('fsync', 'ftruncate'):
-        real, count = getattr(ac.os, name), [0]
+        real = getattr(ac.os, name)
 
-        def flaky(*a, _real=real, _count=count, **k):
-            _count[0] += 1
-            if _count[0] > 1:          # the pending marker succeeds; the record's commit fails
-                raise OSError('injected EIO')
-            return _real(*a, **k)
+        def flaky(fd, *a, _real=real, **k):
+            if os.fstat(fd).st_ino == ino:
+                raise OSError(5, 'injected EIO')
+            return _real(fd, *a, **k)
         monkeypatch.setattr(ac.os, name, flaky)
     with pytest.raises(BridgeError, match='not recorded'):
         b.decide(token, 'approve')
-    assert b.decision_for('demo-1') is None          # recovery fails: reader refuses
+    assert b.decision_for('demo-1') is None          # VOID marker; cut fails: reader refuses
     monkeypatch.undo()
-    assert b.decision_for('demo-1') is None          # recovery succeeds: write rolled back
+    assert b.decision_for('demo-1') is None          # next lock holder cuts the voided bytes
     assert b.chain.verify().ok
+
+
+def test_uncertain_decision_says_so_and_the_chain_decides(tmp_path, monkeypatch):
+    from axiom_agent import audit_chain as ac
+    b = make(tmp_path)
+    b.chain.append('owner', 'demo.seed', {'I': 'PASS'}, 'demo:seed')
+    token, _ = b.issue('demo-1', PAYLOAD)
+
+    def uncertain(*a, **k):
+        raise ac.AuditUncertain('write failed and could not be voided')
+    monkeypatch.setattr(ac.Transaction, 'append', uncertain)
+    with pytest.raises(BridgeError, match='outcome uncertain.*decision_for'):
+        b.decide(token, 'approve')

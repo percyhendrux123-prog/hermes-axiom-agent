@@ -295,20 +295,6 @@ def test_symlinked_chain_and_lock_are_refused(tmp_path):
     assert verify(tmp_path / 'axiom' / 'audit_chain.lock').reason.startswith('unreadable')
 
 
-def test_failed_fsync_rolls_back_so_nothing_is_recorded(tmp_path, monkeypatch):
-    chain = fill(tmp_path, 2)
-    before = chain.path.read_bytes()
-
-    fail_after(monkeypatch, ac.os, 'fsync', 1, only_once=True)   # only the record's fsync fails
-    with pytest.raises(AuditError, match='write failed'):
-        chain.append('owner', 'demo.approve', {'III': 'APPROVED'}, 'demo:x')
-    assert chain.path.read_bytes() == before        # rolled back at once
-    assert (tmp_path / 'axiom' / ac.PENDING_FILE).read_bytes() == b''
-    monkeypatch.undo()
-    assert chain.path.read_bytes() == before
-    assert chain.verify().line() == 'VALID (2 records verified)'
-
-
 def test_short_writes_are_completed_and_zero_writes_roll_back(tmp_path, monkeypatch):
     chain = fill(tmp_path, 1)
     real = os.write
@@ -422,60 +408,6 @@ def fail_after(monkeypatch, module, name, ok_calls, only_once=False):
     monkeypatch.setattr(module, name, flaky)
 
 
-def test_failed_rollback_leaves_a_marker_that_every_reader_honours(tmp_path, monkeypatch):
-    chain = fill(tmp_path, 2)
-    fail_after(monkeypatch, ac.os, 'fsync', 1)       # the marker syncs; the record's fsync fails
-    fail_after(monkeypatch, ac.os, 'ftruncate', 1)   # and so does every rollback
-    with pytest.raises(AuditError, match='write failed'):
-        chain.append('owner', 'bridge.decision', {'III': 'APPROVED'}, 'action:demo-1;payload:x')
-    assert chain.path.read_bytes().count(b'\n') == 3   # the uncertain bytes are on disk
-    # The bytes may be on disk, but nobody may read them as a record while recovery fails.
-    assert not chain.verify().ok
-    with pytest.raises(AuditError, match='could not be rolled back'):
-        chain.snapshot()
-    monkeypatch.undo()
-    # The next lock holder rolls the unconfirmed write back.
-    assert chain.verify().line() == 'VALID (2 records verified)'
-    assert (tmp_path / 'axiom' / ac.PENDING_FILE).read_bytes() == b''
-    assert all(e['action_type'] == 'demo.action' for e in chain.entries())
-
-
-def test_unconfirmed_commit_is_rolled_back_by_the_next_lock_holder(tmp_path, monkeypatch):
-    chain = fill(tmp_path, 1)
-    real = ac._set_pending
-    calls = []
-
-    def clear_fails(dir_fd, value):
-        calls.append(value)
-        if value == b'' and len(calls) == 2:
-            raise OSError('injected EIO')
-        return real(dir_fd, value)
-    monkeypatch.setattr(ac, '_set_pending', clear_fails)
-    with pytest.raises(AuditError, match='rolled back'):
-        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
-    monkeypatch.undo()
-    assert chain.verify().line() == 'VALID (1 records verified)'
-
-
-def test_write_is_not_attempted_when_it_cannot_be_marked(tmp_path, monkeypatch):
-    chain = fill(tmp_path, 1)
-    before = chain.path.read_bytes()
-    monkeypatch.setattr(ac, '_set_pending', _fail)
-    with pytest.raises(AuditError, match='could not mark'):
-        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
-    monkeypatch.undo()
-    assert chain.path.read_bytes() == before
-
-
-@pytest.mark.parametrize('marker, reason', [(b'12x', 'marker is corrupt'), (b'999999', 'shorter')])
-def test_bad_pending_marker_fails_closed(tmp_path, marker, reason):
-    chain = fill(tmp_path, 1)
-    write_private(tmp_path / 'axiom' / ac.PENDING_FILE, marker)
-    with pytest.raises(AuditError, match=reason):
-        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
-    assert not chain.verify().ok
-
-
 def test_same_length_change_after_snapshot_is_refused(tmp_path):
     chain = fill(tmp_path, 1)
     with chain.transaction() as tx:
@@ -508,3 +440,175 @@ def test_non_finite_and_deeply_nested_lines_are_invalid_not_crashes(tmp_path):
         chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
     chain.path.write_bytes(b'[' * 3000 + b'\n')
     assert chain.verify().reason == 'not valid JSON'
+
+
+# ---- interrupted writes: marker, rollback, void, uncertain -----------------------------
+
+def on_file(monkeypatch, name, path, times=None):
+    """Make os.<name> raise EIO only for descriptors of `path` (by inode), `times` times."""
+    real, ino, left = getattr(ac.os, name), os.stat(path).st_ino, [times]
+
+    def flaky(fd, *a, **k):
+        if isinstance(fd, int) and os.fstat(fd).st_ino == ino and (left[0] is None or left[0] > 0):
+            if left[0] is not None:
+                left[0] -= 1
+            raise OSError(5, 'injected EIO')
+        return real(fd, *a, **k)
+    monkeypatch.setattr(ac.os, name, flaky)
+
+
+def marker(tmp_path):
+    path = tmp_path / 'axiom' / ac.PENDING_FILE
+    return path.read_bytes() if path.exists() else None
+
+
+def leftovers(tmp_path):
+    return sorted(p.name for p in (tmp_path / 'axiom').iterdir() if p.name.startswith('.pending'))
+
+
+def test_failed_commit_is_rolled_back_and_nothing_is_recorded(tmp_path, monkeypatch):
+    chain = fill(tmp_path, 2)
+    before = chain.path.read_bytes()
+    on_file(monkeypatch, 'fsync', chain.path, times=1)          # the record's fsync fails once
+    with pytest.raises(AuditError, match='write failed .*nothing recorded$'):
+        chain.append('owner', 'demo.approve', {'III': 'APPROVED'}, 'demo:x')
+    assert chain.path.read_bytes() == before and marker(tmp_path) is None
+    assert leftovers(tmp_path) == []
+
+
+def test_failed_rollback_publishes_void_and_readers_refuse_until_cut(tmp_path, monkeypatch):
+    chain = fill(tmp_path, 2)
+    on_file(monkeypatch, 'fsync', chain.path)
+    on_file(monkeypatch, 'ftruncate', chain.path)
+    with pytest.raises(AuditError, match='rollback pending') as caught:
+        chain.append('owner', 'bridge.decision', {'III': 'APPROVED'}, 'action:demo-1;payload:x')
+    assert not isinstance(caught.value, ac.AuditUncertain)
+    assert marker(tmp_path).startswith(b'VOID ')
+    assert chain.path.read_bytes().count(b'\n') == 3            # the voided bytes are on disk
+    assert not chain.verify().ok                                 # cannot cut yet: refuse
+    monkeypatch.undo()
+    assert chain.verify().line() == 'VALID (2 records verified)'  # next lock holder cuts it
+    assert marker(tmp_path) is None
+
+
+def test_unvoidable_failure_is_reported_uncertain_and_the_chain_decides(tmp_path, monkeypatch):
+    chain = fill(tmp_path, 2)
+    on_file(monkeypatch, 'fsync', chain.path)
+    on_file(monkeypatch, 'ftruncate', chain.path)
+    real = ac._publish_marker
+    calls = []
+
+    def second_fails(*a):
+        calls.append(a[1])
+        if len(calls) > 1:
+            raise OSError(5, 'injected EIO')
+        return real(*a)
+    monkeypatch.setattr(ac, '_publish_marker', second_fails)
+    with pytest.raises(ac.AuditUncertain, match='uncertain'):
+        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+    assert calls == [b'PENDING', b'VOID']
+    monkeypatch.undo()
+    # The complete record matches its PENDING marker, so it is kept: the caller was told the
+    # outcome is uncertain and that the chain decides.
+    assert chain.verify().line() == 'VALID (3 records verified)'
+    assert marker(tmp_path) is None
+
+
+def test_marker_clear_failure_after_commit_keeps_the_record(tmp_path, monkeypatch):
+    chain = fill(tmp_path, 1)
+
+    def broken(dir_fd):
+        raise OSError(5, 'injected EIO')
+    monkeypatch.setattr(ac, '_clear_marker', broken)
+    entry = chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')   # committed: success
+    assert marker(tmp_path).startswith(b'PENDING ')
+    monkeypatch.undo()
+    assert chain.verify().line() == 'VALID (2 records verified)'
+    assert chain.entries()[-1] == entry and marker(tmp_path) is None
+
+
+def test_clear_failure_after_a_clean_rollback_is_harmless(tmp_path, monkeypatch):
+    chain = fill(tmp_path, 1)
+    before = chain.path.read_bytes()
+    on_file(monkeypatch, 'fsync', chain.path, times=1)
+    monkeypatch.setattr(ac, '_clear_marker', _fail)
+    with pytest.raises(AuditError, match='nothing recorded$'):
+        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+    monkeypatch.undo()
+    assert marker(tmp_path).startswith(b'PENDING ')
+    assert chain.verify().line() == 'VALID (1 records verified)'
+    assert chain.path.read_bytes() == before and marker(tmp_path) is None
+
+
+def test_write_is_not_attempted_when_it_cannot_be_marked(tmp_path, monkeypatch):
+    chain = fill(tmp_path, 1)
+    before = chain.path.read_bytes()
+    monkeypatch.setattr(ac.os, 'replace', _fail)
+    with pytest.raises(AuditError, match='could not mark'):
+        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+    monkeypatch.undo()
+    assert chain.path.read_bytes() == before
+    assert marker(tmp_path) is None and leftovers(tmp_path) == []
+
+
+def test_marker_publish_failure_and_temp_cleanup_failure_still_refuse(tmp_path, monkeypatch):
+    chain = fill(tmp_path, 1)
+    monkeypatch.setattr(ac.os, 'replace', _fail)
+    monkeypatch.setattr(ac.os, 'unlink', _fail)
+    with pytest.raises(AuditError, match='could not mark'):
+        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+
+
+def test_torn_record_after_pending_marker_is_cut(tmp_path):
+    chain = fill(tmp_path, 1)
+    before = chain.path.read_bytes()
+    with open(chain.path, 'ab') as handle:
+        handle.write(b'{"seq":2,"timest')                         # crash mid-write
+    dir_fd = os.open(tmp_path / 'axiom', os.O_RDONLY)
+    try:
+        ac._publish_marker(dir_fd, b'PENDING', len(before), '0' * 64)
+        ac._clear_marker(dir_fd)
+        ac._clear_marker(dir_fd)                                 # clearing twice is a no-op
+        ac._publish_marker(dir_fd, b'PENDING', len(before), '0' * 64)
+    finally:
+        os.close(dir_fd)
+    assert chain.verify().line() == 'VALID (1 records verified)'
+    assert chain.path.read_bytes() == before
+
+
+@pytest.mark.parametrize('content, extra, reason', [
+    (b'PENDING 12', b'', 'marker is corrupt'),
+    (b'PENDING 999999 ' + b'0' * 64 + b'\n', b'', 'shorter'),
+    (None, b'{"foreign":1}\n', 'not the marked record'),
+    (None, b'a\nb\n', 'more than one record'),
+])
+def test_bad_markers_or_foreign_bytes_refuse_and_truncate_nothing(tmp_path, content, extra, reason):
+    chain = fill(tmp_path, 1)
+    size = len(chain.path.read_bytes())
+    with open(chain.path, 'ab') as handle:
+        handle.write(extra)
+    before = chain.path.read_bytes()
+    write_private(tmp_path / 'axiom' / ac.PENDING_FILE,
+                  content or b'PENDING %d %s\n' % (size, b'0' * 64))
+    with pytest.raises(AuditError, match=reason):
+        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+    assert not chain.verify().ok
+    assert chain.path.read_bytes() == before
+
+
+def test_unreadable_marker_makes_readers_refuse_not_crash(tmp_path, monkeypatch):
+    chain = fill(tmp_path, 1)
+    write_private(tmp_path / 'axiom' / ac.PENDING_FILE, b'PENDING 0 ' + b'0' * 64 + b'\n')
+    on_file(monkeypatch, 'read', tmp_path / 'axiom' / ac.PENDING_FILE)
+    result = chain.verify()
+    assert not result.ok and 'could not be resolved' in result.reason
+    from axiom_agent.bridge import Bridge
+    assert Bridge(tmp_path, chain=chain).decision_for('demo-1') is None
+
+
+def test_floats_and_overflowing_numbers_are_invalid_lines(tmp_path):
+    chain = fill(tmp_path, 2)
+    data = chain.path.read_bytes()
+    for literal in (b'1e999', b'1.5', b'-1e999'):
+        chain.path.write_bytes(data.replace(b'"seq":1', b'"seq":' + literal, 1))
+        assert chain.verify().line() == 'TAMPERED at seq 1: not valid JSON'
