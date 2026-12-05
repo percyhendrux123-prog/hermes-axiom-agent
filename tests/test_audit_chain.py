@@ -359,7 +359,7 @@ def test_export_rejects_unknown_format_and_bad_dir(tmp_path):
     with pytest.raises(AuditError):
         render(b'', 'pdf', chain.verify())
     write_private(tmp_path / 'axiom' / 'exports', b'not a dir')
-    with pytest.raises(AuditError, match='exports path'):
+    with pytest.raises(AuditError, match='exports directory unavailable'):
         export(chain, 'csv', require_valid=False)
     (tmp_path / 'axiom' / 'exports').unlink()
     (tmp_path / 'axiom' / 'exports').mkdir(mode=0o755)
@@ -384,3 +384,24 @@ def test_state_dir_removed_between_mkdir_and_open_fails_closed(tmp_path, monkeyp
     monkeypatch.setattr(ac.os, 'mkdir', lambda path, mode=0o777, **k: None)
     with pytest.raises(AuditError, match='unavailable'):
         AuditChain(tmp_path).append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+
+
+def test_directory_swapped_while_opening_is_refused(tmp_path, monkeypatch):
+    fill(tmp_path, 1)
+    decoy = os.stat(tmp_path)
+    real = os.stat
+
+    def swapped(path, *a, **k):
+        return decoy if k.get('follow_symlinks') is False else real(path, *a, **k)
+    monkeypatch.setattr(ac.os, 'stat', swapped)
+    with pytest.raises(AuditError, match='changed while it was opened'):
+        AuditChain(tmp_path).append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+
+
+def test_exports_symlink_is_refused(tmp_path):
+    chain = fill(tmp_path, 1)
+    (tmp_path / 'elsewhere').mkdir(mode=0o700)
+    (tmp_path / 'axiom' / 'exports').symlink_to(tmp_path / 'elsewhere')
+    with pytest.raises(AuditError, match='symlink'):
+        export(chain, 'csv', require_valid=False)
+    assert list((tmp_path / 'elsewhere').iterdir()) == []

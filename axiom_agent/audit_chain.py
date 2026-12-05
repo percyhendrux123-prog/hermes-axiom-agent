@@ -99,14 +99,31 @@ def open_state_dir(home, *, create: bool) -> int | None:
         except OSError as exc:
             raise AuditError(f'state directory unavailable ({exc.__class__.__name__})') from None
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | _OPEN)
+        return open_dir(path, 'state directory')
     except FileNotFoundError:
         if create:
             raise AuditError('state directory unavailable (FileNotFoundError)') from None
         return None
+
+
+def open_dir(name, what: str, dir_fd=None) -> int:
+    """Open a private directory without following a symlink. The lstat before and the
+    fstat after must name the same inode, so a link or swap is refused even on kernels
+    whose O_NOFOLLOW|O_DIRECTORY follows links. Raises FileNotFoundError if absent."""
+    try:
+        before = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if stat.S_ISLNK(before.st_mode):
+            raise AuditError(f'{what} unavailable or a symlink (symlink)')
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | _OPEN, dir_fd=dir_fd)
+    except FileNotFoundError:
+        raise
     except OSError as exc:
-        raise AuditError(f'state directory unavailable or a symlink ({exc.__class__.__name__})') from None
-    return _private(fd, 'state directory', directory=True)
+        raise AuditError(f'{what} unavailable or a symlink ({exc.__class__.__name__})') from None
+    after = os.fstat(fd)
+    if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
+        os.close(fd)
+        raise AuditError(f'{what} changed while it was opened')
+    return _private(fd, what, directory=True)
 
 
 def open_private(dir_fd: int, name: str, flags: int, *, exact=None) -> int | None:
@@ -384,11 +401,7 @@ def export(chain: AuditChain, fmt: str, *, require_valid: bool, now=None) -> tup
             os.mkdir('exports', 0o700, dir_fd=dir_fd)
         except FileExistsError:
             pass
-        try:
-            out_fd = os.open('exports', os.O_RDONLY | os.O_DIRECTORY | _OPEN, dir_fd=dir_fd)
-        except OSError as exc:
-            raise AuditError(f'exports path is not a directory ({exc.__class__.__name__})') from None
-        _private(out_fd, 'exports directory', directory=True)
+        out_fd = open_dir('exports', 'exports directory', dir_fd)
         try:
             stamp = (now or datetime.now(timezone.utc)).strftime('%Y%m%dT%H%M%S%fZ')
             name = f'audit-{stamp}.{fmt}'
