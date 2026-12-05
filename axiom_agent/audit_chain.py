@@ -38,6 +38,7 @@ _TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z\Z')
 MAX_LINE = 4096
 CHAIN_FILE = 'audit_chain.jsonl'
 LOCK_FILE = 'audit_chain.lock'
+PENDING_FILE = 'audit_chain.pending'
 _OPEN = os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0)
 
 
@@ -185,7 +186,7 @@ def _check_entry(entry, expected_seq, prev_hash):
         return 'prev_hash does not link to the previous entry'
     if not isinstance(entry['entry_hash'], str) or not _HEX64.match(entry['entry_hash']):
         return 'entry_hash is malformed'
-    if compute_hash(entry) != entry['entry_hash']:
+    if compute_hash(entry) != entry['entry_hash']:  # parsed JSON is always encodable
         return 'entry_hash does not match contents'
     if not isinstance(entry['timestamp_utc'], str) or not _TIME.match(entry['timestamp_utc']):
         return 'timestamp_utc is malformed'
@@ -196,10 +197,14 @@ def _check_entry(entry, expected_seq, prev_hash):
     return ''
 
 
+def _no_constants(name):
+    raise ValueError(f'non-finite number {name}')
+
+
 def _parse(line: bytes):
     try:
-        return json.loads(line.decode('ascii'))
-    except (UnicodeDecodeError, ValueError):
+        return json.loads(line.decode('ascii'), parse_constant=_no_constants)
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
 
 
@@ -272,23 +277,79 @@ class Transaction:
         line = canonical(entry) + b'\n'
         if len(line) > MAX_LINE:
             raise AuditError('entry is too large')
-        fd = open_private(self.dir_fd, CHAIN_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+        fd = open_private(self.dir_fd, CHAIN_FILE, os.O_RDWR | os.O_APPEND | os.O_CREAT)
         try:
-            size = os.fstat(fd).st_size
-            if size != len(self.data):
+            os.lseek(fd, 0, os.SEEK_SET)
+            if read_all(fd) != self.data:
                 raise AuditError('chain changed outside the lock; refusing')
+            size = len(self.data)
+            try:
+                _set_pending(self.dir_fd, str(size).encode('ascii'))
+            except OSError as exc:
+                raise AuditError(f'could not mark the write ({exc.__class__.__name__}); nothing recorded') from None
             try:
                 write_all(fd, line)
                 os.fsync(fd)
             except OSError as exc:
-                # Roll back so a failed commit can never be read as a record.
-                os.ftruncate(fd, size)
+                # Roll back so a failed commit can never be read as a record. If the rollback
+                # fails too, the pending marker stays and every reader refuses until the
+                # next lock holder rolls the chain back to `size`.
+                try:
+                    os.ftruncate(fd, size)
+                    os.fsync(fd)
+                    _set_pending(self.dir_fd, b'')
+                except OSError:
+                    pass
                 raise AuditError(f'write failed ({exc.__class__.__name__}); nothing recorded') from None
+            try:
+                _set_pending(self.dir_fd, b'')
+            except OSError as exc:
+                raise AuditError(f'write not confirmed ({exc.__class__.__name__}); '
+                                 'it will be rolled back') from None
         finally:
             os.close(fd)
         self.data += line
         self.result = VerifyResult(True, entry['seq'], None, '', entry['entry_hash'])
         return entry
+
+
+def _set_pending(dir_fd: int, value: bytes) -> None:
+    fd = open_private(dir_fd, PENDING_FILE, os.O_RDWR | os.O_CREAT)
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        write_all(fd, value)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _recover(dir_fd: int) -> None:
+    """Undo a write that was not confirmed: cut the chain back to its size before it."""
+    fd = open_private(dir_fd, PENDING_FILE, os.O_RDONLY)
+    if fd is None:
+        return
+    try:
+        raw = read_all(fd)
+    finally:
+        os.close(fd)
+    if not raw:
+        return
+    if not raw.isdigit() or len(raw) > 19:
+        raise AuditError('pending-write marker is corrupt; refusing')
+    size = int(raw)
+    chain = open_private(dir_fd, CHAIN_FILE, os.O_WRONLY | os.O_CREAT)
+    try:
+        if os.fstat(chain).st_size < size:
+            raise AuditError('chain is shorter than before the pending write; refusing')
+        os.ftruncate(chain, size)
+        os.fsync(chain)
+        _set_pending(dir_fd, b'')
+    except OSError as exc:
+        raise AuditError(f'unconfirmed write could not be rolled back ({exc.__class__.__name__}); '
+                         'refusing') from None
+    finally:
+        os.close(chain)
 
 
 class AuditChain:
@@ -311,6 +372,7 @@ class AuditChain:
             lock_fd = open_private(dir_fd, LOCK_FILE, os.O_RDWR | os.O_CREAT)
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                _recover(dir_fd)
                 fd = open_private(dir_fd, CHAIN_FILE, os.O_RDONLY)
                 data = b''
                 if fd is not None:

@@ -493,3 +493,32 @@ def test_decision_lookup_in_an_unsafe_state_dir_is_none(tmp_path):
     home.mkdir()
     (home / 'axiom').symlink_to(tmp_path / 'real' / 'axiom')
     assert Bridge(home).decision_for('demo-1') is None
+
+
+def test_deeply_nested_callback_is_refused_and_recorded(tmp_path):
+    b = make(tmp_path)
+    with pytest.raises(BridgeError, match='not JSON'):
+        b.handle_callback(b'[' * 3000)
+    assert last(b)['evidence_ref'].endswith('reason:callback-is-not-json')
+
+
+def test_rollback_failure_during_a_decision_is_never_read_as_approved(tmp_path, monkeypatch):
+    from axiom_agent import audit_chain as ac
+    b = make(tmp_path)
+    token, _ = b.issue('demo-1', PAYLOAD)
+
+    for name in ('fsync', 'ftruncate'):
+        real, count = getattr(ac.os, name), [0]
+
+        def flaky(*a, _real=real, _count=count, **k):
+            _count[0] += 1
+            if _count[0] > 1:          # the pending marker succeeds; the record's commit fails
+                raise OSError('injected EIO')
+            return _real(*a, **k)
+        monkeypatch.setattr(ac.os, name, flaky)
+    with pytest.raises(BridgeError, match='not recorded'):
+        b.decide(token, 'approve')
+    assert b.decision_for('demo-1') is None          # recovery fails: reader refuses
+    monkeypatch.undo()
+    assert b.decision_for('demo-1') is None          # recovery succeeds: write rolled back
+    assert b.chain.verify().ok

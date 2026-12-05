@@ -138,20 +138,31 @@ def test_notify_failure_in_background_is_swallowed(tmp_path):
 def test_notifier_is_one_bounded_worker_that_survives_errors():
     import threading
     from axiom_agent.audit_service import Notifier
-    gate, done = threading.Event(), threading.Event()
+    started, gate, done = threading.Event(), threading.Event(), threading.Event()
     notifier = Notifier(size=2)
+    before = {t.ident for t in threading.enumerate()}
+
+    def first():
+        started.set()
+        gate.wait(2)
 
     def boom():
         raise RuntimeError('job failed')
-    assert notifier.submit(lambda: gate.wait(2))
+    assert notifier.submit(first)
+    assert started.wait(2)                         # the worker holds job 1; queue is empty
     assert notifier.submit(boom)
     assert notifier.submit(done.set)
     assert not notifier.submit(done.set)          # queue full: dropped, caller is told
+    workers = [t for t in threading.enumerate()
+               if t.ident not in before and t.name == 'axiom-bridge-notify']
+    assert len(workers) == 1                       # still one worker while it is blocked
     gate.set()
-    assert done.wait(2)
+    assert done.wait(2)                            # survived the failing job
     notifier.jobs.join()
-    assert sum(t.name == 'axiom-bridge-notify' for t in threading.enumerate()) >= 1
-    assert notifier.started
+    assert notifier.submit(lambda: None)
+    notifier.jobs.join()
+    assert len([t for t in threading.enumerate()
+                if t.ident not in before and t.name == 'axiom-bridge-notify']) == 1
 
 
 def test_full_queue_is_recorded_not_sent(tmp_path):
@@ -229,3 +240,14 @@ def test_command_bridge_flow_never_prints_the_key(tmp_path):
     outputs = [svc.command(c) for c in ('bridge status', 'verify', 'export --format jsonl')]
     assert all(key.hex() not in out for out in outputs)
     assert key.hex() not in json.dumps(entries(tmp_path))
+
+
+def test_hooks_never_raise_on_a_chain_holding_non_finite_numbers(tmp_path):
+    svc = service(tmp_path)
+    svc.on_approval_request(**REQUEST)
+    svc.on_approval_request(**dict(REQUEST, tool_call_id='c2'))
+    path = tmp_path / 'axiom' / 'audit_chain.jsonl'
+    path.write_bytes(path.read_bytes().replace(b'"seq":1', b'"seq":NaN', 1))
+    assert svc.on_approval_request(**REQUEST) is None
+    assert svc.on_approval_response(**REQUEST, choice='once') is None
+    assert svc.command('verify').startswith('TAMPERED at seq 1: not valid JSON')

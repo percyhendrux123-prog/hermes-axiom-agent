@@ -299,11 +299,11 @@ def test_failed_fsync_rolls_back_so_nothing_is_recorded(tmp_path, monkeypatch):
     chain = fill(tmp_path, 2)
     before = chain.path.read_bytes()
 
-    def broken(fd):
-        raise OSError('injected fsync failure')
-    monkeypatch.setattr(ac.os, 'fsync', broken)
-    with pytest.raises(AuditError, match='nothing recorded'):
+    fail_after(monkeypatch, ac.os, 'fsync', 1, only_once=True)   # only the record's fsync fails
+    with pytest.raises(AuditError, match='write failed'):
         chain.append('owner', 'demo.approve', {'III': 'APPROVED'}, 'demo:x')
+    assert chain.path.read_bytes() == before        # rolled back at once
+    assert (tmp_path / 'axiom' / ac.PENDING_FILE).read_bytes() == b''
     monkeypatch.undo()
     assert chain.path.read_bytes() == before
     assert chain.verify().line() == 'VALID (2 records verified)'
@@ -405,3 +405,106 @@ def test_exports_symlink_is_refused(tmp_path):
     with pytest.raises(AuditError, match='symlink'):
         export(chain, 'csv', require_valid=False)
     assert list((tmp_path / 'elsewhere').iterdir()) == []
+
+
+def _fail(*a, **k):
+    raise OSError('injected EIO')
+
+
+def fail_after(monkeypatch, module, name, ok_calls, only_once=False):
+    real, count = getattr(module, name), [0]
+
+    def flaky(*a, **k):
+        count[0] += 1
+        if count[0] > ok_calls and not (only_once and count[0] > ok_calls + 1):
+            raise OSError('injected EIO')
+        return real(*a, **k)
+    monkeypatch.setattr(module, name, flaky)
+
+
+def test_failed_rollback_leaves_a_marker_that_every_reader_honours(tmp_path, monkeypatch):
+    chain = fill(tmp_path, 2)
+    fail_after(monkeypatch, ac.os, 'fsync', 1)       # the marker syncs; the record's fsync fails
+    fail_after(monkeypatch, ac.os, 'ftruncate', 1)   # and so does every rollback
+    with pytest.raises(AuditError, match='write failed'):
+        chain.append('owner', 'bridge.decision', {'III': 'APPROVED'}, 'action:demo-1;payload:x')
+    assert chain.path.read_bytes().count(b'\n') == 3   # the uncertain bytes are on disk
+    # The bytes may be on disk, but nobody may read them as a record while recovery fails.
+    assert not chain.verify().ok
+    with pytest.raises(AuditError, match='could not be rolled back'):
+        chain.snapshot()
+    monkeypatch.undo()
+    # The next lock holder rolls the unconfirmed write back.
+    assert chain.verify().line() == 'VALID (2 records verified)'
+    assert (tmp_path / 'axiom' / ac.PENDING_FILE).read_bytes() == b''
+    assert all(e['action_type'] == 'demo.action' for e in chain.entries())
+
+
+def test_unconfirmed_commit_is_rolled_back_by_the_next_lock_holder(tmp_path, monkeypatch):
+    chain = fill(tmp_path, 1)
+    real = ac._set_pending
+    calls = []
+
+    def clear_fails(dir_fd, value):
+        calls.append(value)
+        if value == b'' and len(calls) == 2:
+            raise OSError('injected EIO')
+        return real(dir_fd, value)
+    monkeypatch.setattr(ac, '_set_pending', clear_fails)
+    with pytest.raises(AuditError, match='rolled back'):
+        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+    monkeypatch.undo()
+    assert chain.verify().line() == 'VALID (1 records verified)'
+
+
+def test_write_is_not_attempted_when_it_cannot_be_marked(tmp_path, monkeypatch):
+    chain = fill(tmp_path, 1)
+    before = chain.path.read_bytes()
+    monkeypatch.setattr(ac, '_set_pending', _fail)
+    with pytest.raises(AuditError, match='could not mark'):
+        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+    monkeypatch.undo()
+    assert chain.path.read_bytes() == before
+
+
+@pytest.mark.parametrize('marker, reason', [(b'12x', 'marker is corrupt'), (b'999999', 'shorter')])
+def test_bad_pending_marker_fails_closed(tmp_path, marker, reason):
+    chain = fill(tmp_path, 1)
+    write_private(tmp_path / 'axiom' / ac.PENDING_FILE, marker)
+    with pytest.raises(AuditError, match=reason):
+        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+    assert not chain.verify().ok
+
+
+def test_same_length_change_after_snapshot_is_refused(tmp_path):
+    chain = fill(tmp_path, 1)
+    with chain.transaction() as tx:
+        chain.path.write_bytes(chain.path.read_bytes().replace(b'ref-0', b'ref-9'))
+        with pytest.raises(AuditError, match='outside the lock'):
+            tx.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+
+
+@pytest.mark.parametrize('swap, reason', [('symlink', 'symlink'), ('fifo', 'private regular file')])
+def test_chain_swapped_after_snapshot_is_refused(tmp_path, swap, reason):
+    chain = fill(tmp_path, 1)
+    (tmp_path / 'decoy').write_bytes(chain.path.read_bytes())
+    with chain.transaction() as tx:
+        chain.path.unlink()
+        if swap == 'symlink':
+            chain.path.symlink_to(tmp_path / 'decoy')
+        else:
+            os.mkfifo(chain.path, 0o600)
+        with pytest.raises(AuditError, match=reason):
+            tx.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+    assert (tmp_path / 'decoy').read_bytes().count(b'\n') == 1
+
+
+def test_non_finite_and_deeply_nested_lines_are_invalid_not_crashes(tmp_path):
+    chain = fill(tmp_path, 2)
+    data = chain.path.read_bytes()
+    chain.path.write_bytes(data.replace(b'"seq":1', b'"seq":Infinity', 1))
+    assert chain.verify().line() == 'TAMPERED at seq 1: not valid JSON'
+    with pytest.raises(AuditError, match='does not verify'):
+        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+    chain.path.write_bytes(b'[' * 3000 + b'\n')
+    assert chain.verify().reason == 'not valid JSON'

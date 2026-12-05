@@ -33,7 +33,7 @@ def test_runtime_imports_and_operations_stay_read_only():
     allowed_imports = {'dataclasses', 'pathlib', 're', 'stat', 'hermes_constants',
                        'os', 'codecs', 'errno'}
     forbidden_calls = {'write_text', 'write_bytes', 'mkdir', 'unlink', 'rename', 'replace',
-                       'register_tool', 'register_middleware', 'set_config', 'dispatch_tool',
+                       'remove', 'rmdir', 'rmtree', 'register_tool', 'register_middleware', 'set_config', 'dispatch_tool',
                        'system', 'popen', 'eval', 'exec'}
     files = [ROOT / '__init__.py', *(path for path in sorted((ROOT / 'axiom_agent').glob('*.py'))
                                      if path.name not in WRITER_MODULES)]

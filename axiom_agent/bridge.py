@@ -175,7 +175,7 @@ class Bridge:
             raise BridgeError('signature is invalid')
         try:
             data = json.loads(_unb64(body))
-        except ValueError:
+        except (ValueError, RecursionError):
             raise BridgeError('token body is malformed') from None
         if (not isinstance(data, dict) or set(data) != {'v', 'action_id', 'payload_hash', 'exp', 'nonce'}
                 or data['v'] != 1 or type(data['exp']) is not int
@@ -230,7 +230,7 @@ class Bridge:
                 raise BridgeError('callback body is missing or too large')
             try:
                 data = json.loads(bytes(body))
-            except ValueError:
+            except (ValueError, RecursionError):
                 raise BridgeError('callback is not JSON') from None
             if not isinstance(data, dict) or not set(data) <= {'token', 'decision', 'payload_hash'}:
                 raise BridgeError('callback fields are invalid')

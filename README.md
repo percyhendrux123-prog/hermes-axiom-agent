@@ -94,7 +94,11 @@ line per entry:
 
 Every writer (the approval hooks and the bridge) takes one exclusive file lock,
 re-verifies the whole chain, and only then appends; a short or failed write is
-rolled back before the lock is released. A write is refused, and nothing is
+rolled back before the lock is released. Before each write the pre-write size is
+recorded in `audit_chain.pending`; if the write cannot be confirmed or rolled
+back, that marker stays, every reader refuses the chain, and the next lock holder
+cuts the chain back to that size. An unconfirmed record is therefore never read
+as a decision. A write is refused, and nothing is
 recorded, when the input is invalid, the chain does not verify, or a state path
 is a symlink, not owned by you, or readable by group or others (the directory
 must be 0700-private, files 0600-private). A chain that does not verify is never

@@ -101,19 +101,19 @@ class AuditService:
         try:
             chain.append(self._actor(), 'approval.requested', {'III': 'HELD'},
                          f'action:{action_id};payload:{payload_hash}')
-        except AuditError:
+        except Exception:
             return None  # Unwritable chain: no notification goes out unrecorded.
         bridge = self._bridge()
         try:
             if bridge.webhook_url() is None:
                 return None
-        except BridgeError:
+        except Exception:
             return None
         if not self.notifier.submit(lambda: bridge.notify_held(action_id, payload_hash, label)):
             try:
                 chain.append('operator', 'bridge.notify', {'III': 'HELD'},
                              f'action:{action_id};payload:{payload_hash};outcome:dropped-queue-full')
-            except AuditError:
+            except Exception:
                 pass
         return None
 
@@ -128,8 +128,8 @@ class AuditService:
             self._chain().append(actor, 'approval.response',
                                  {'III': 'APPROVED' if approved else 'REJECTED'},
                                  f'action:{action_id_for(kwargs)};choice:{choice or "unknown"}')
-        except AuditError:
-            pass
+        except Exception:
+            pass  # Observer: never raise into Hermes's approval flow.
         return None
 
     # ---- /axiom ---------------------------------------------------------------------
