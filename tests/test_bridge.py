@@ -495,11 +495,24 @@ def test_decision_lookup_in_an_unsafe_state_dir_is_none(tmp_path):
     assert Bridge(home).decision_for('demo-1') is None
 
 
-def test_deeply_nested_callback_is_refused_and_recorded(tmp_path):
+def test_deeply_nested_callback_is_refused_and_recorded(tmp_path, monkeypatch):
     b = make(tmp_path)
     with pytest.raises(BridgeError, match='not JSON'):
-        b.handle_callback(b'[' * 3000)
+        b.handle_callback(b'[' * 4000)
     assert last(b)['evidence_ref'].endswith('reason:callback-is-not-json')
+
+    class Deep:
+        @staticmethod
+        def loads(*a, **k):
+            raise RecursionError('maximum recursion depth exceeded')
+    monkeypatch.setattr(bridge_mod, 'json', Deep)   # decoder recursion, as fault-injected in review
+    with pytest.raises(BridgeError, match='not JSON'):
+        b.handle_callback(b'[[[]]]')
+    token, _ = b.issue('demo-1', PAYLOAD)
+    with pytest.raises(BridgeError, match='body is malformed'):
+        b.decide(token, 'approve')
+    monkeypatch.undo()
+    assert last(b)['evidence_ref'].endswith('reason:token-body-is-malformed')
 
 
 def test_rollback_failure_during_a_decision_is_never_read_as_approved(tmp_path, monkeypatch):
