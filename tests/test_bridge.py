@@ -69,17 +69,6 @@ def test_unsafe_keys_are_refused(tmp_path, setup, reason):
         b.issue('demo-1', PAYLOAD)
 
 
-def test_symlinked_or_directory_key_is_refused(tmp_path):
-    b = make(tmp_path)
-    real = tmp_path / 'elsewhere.key'
-    os.rename(b.key_path, real)
-    b.key_path.symlink_to(real)
-    assert 'unreadable' in b.key_status()
-    b.key_path.unlink()
-    b.key_path.mkdir()
-    assert 'regular file' in b.key_status()
-
-
 def test_missing_key_refuses_issue(tmp_path):
     with pytest.raises(BridgeError, match='missing'):
         Bridge(tmp_path).issue('demo-1', PAYLOAD)
@@ -196,55 +185,6 @@ def test_bad_decision_and_changed_payload_are_refused(tmp_path):
     assert b.decide(token, 'approve')['article_checks'] == {'III': 'APPROVED'}
     with pytest.raises(BridgeError, match='malformed'):
         b.decide(None, 'approve')
-
-
-def test_corrupt_or_unsafe_nonce_store_refuses_all(tmp_path):
-    b = make(tmp_path)
-    token, _ = b.issue('demo-1', PAYLOAD)
-    store = tmp_path / 'axiom' / 'bridge_nonces.json'
-    store.write_text('{"x": "not-int"}')
-    with pytest.raises(BridgeError, match='corrupt'):
-        b.decide(token, 'approve')
-    store.write_text('not json')
-    with pytest.raises(BridgeError, match='corrupt'):
-        b.decide(token, 'approve')
-    store.unlink()
-    store.symlink_to(tmp_path / 'target')
-    with pytest.raises(BridgeError, match='unavailable'):
-        b.decide(token, 'approve')
-    store.unlink()
-    os.mkfifo(store)
-    with pytest.raises(BridgeError, match='regular file'):
-        b.decide(token, 'approve')
-
-
-def test_expired_nonces_are_pruned_and_store_is_bounded(tmp_path, monkeypatch):
-    clock = Clock()
-    b = make(tmp_path, clock=clock)
-    old, _ = b.issue('demo-old', PAYLOAD)
-    b.decide(old, 'approve')
-    clock.now += TTL_SECONDS + 1
-    fresh, claims = b.issue('demo-new', PAYLOAD)
-    b.decide(fresh, 'approve')
-    store = json.loads((tmp_path / 'axiom' / 'bridge_nonces.json').read_text())
-    assert list(store) == [claims.nonce]
-    monkeypatch.setattr(bridge_mod, 'MAX_NONCES', 1)
-    third, _ = b.issue('demo-3', PAYLOAD)
-    with pytest.raises(BridgeError, match='too many'):
-        b.decide(third, 'approve')
-
-
-def test_unrecordable_decision_is_not_approved(tmp_path, monkeypatch):
-    b = make(tmp_path)
-    token, _ = b.issue('demo-1', PAYLOAD)
-
-    def broken(*a, **k):
-        raise AuditError('disk full')
-    monkeypatch.setattr(b.chain, 'append', broken)
-    with pytest.raises(BridgeError, match='not recorded'):
-        b.decide(token, 'approve')
-    with pytest.raises(BridgeError, match='replay'):   # refusal logging also fails quietly
-        b.decide(token, 'approve')
 
 
 def test_one_decision_per_action_and_none_after_a_local_answer(tmp_path):
@@ -390,3 +330,166 @@ def test_notify_log_failure_is_quiet(tmp_path, monkeypatch):
         raise AuditError('disk full')
     monkeypatch.setattr(b.chain, 'append', broken)
     assert b.notify_held('demo-1', PAYLOAD, 'x', opener=Ok()) is None
+
+
+def test_symlinked_or_directory_key_is_refused(tmp_path):
+    b = make(tmp_path)
+    real = tmp_path / 'elsewhere.key'
+    os.rename(b.key_path, real)
+    b.key_path.symlink_to(real)
+    assert 'symlink' in b.key_status()
+    b.key_path.unlink()
+    b.key_path.mkdir(mode=0o700)
+    assert 'private regular file' in b.key_status()
+
+
+def test_key_in_a_symlinked_or_shared_state_dir_is_refused(tmp_path):
+    (tmp_path / 'real').mkdir()
+    make(tmp_path / 'real')
+    home = tmp_path / 'home'
+    home.mkdir()
+    (home / 'axiom').symlink_to(tmp_path / 'real' / 'axiom')
+    assert 'symlink' in Bridge(home).key_status()
+    with pytest.raises(BridgeError, match='symlink'):
+        Bridge(home).init_key()
+    (tmp_path / 'real' / 'axiom').chmod(0o755)
+    assert 'private directory' in Bridge(tmp_path / 'real').key_status()
+
+
+def test_key_publication_is_atomic_and_leaves_no_temp(tmp_path, monkeypatch):
+    b = make(tmp_path)
+    assert sorted(p.name for p in (tmp_path / 'axiom').iterdir()) == ['bridge.key']
+    assert b.init_key() == 'bridge key already present (0600)'
+    assert sorted(p.name for p in (tmp_path / 'axiom').iterdir()) == ['bridge.key']
+    other = tmp_path / 'other'
+    other.mkdir()
+
+    def broken(fd):
+        raise OSError('injected fsync failure')
+    monkeypatch.setattr(bridge_mod.os, 'fsync', broken)
+    with pytest.raises(OSError):
+        Bridge(other).init_key()
+    monkeypatch.undo()
+    assert list((other / 'axiom').iterdir()) == []      # no key, no temp: nothing half-written
+
+
+def test_concurrent_decisions_for_one_action_record_exactly_one(tmp_path):
+    import threading
+    b = make(tmp_path)
+    tokens = [b.issue('demo-race', PAYLOAD)[0] for _ in range(8)]
+    outcomes = []
+
+    def run(token, decision):
+        try:
+            outcomes.append(b.decide(token, decision)['article_checks']['III'])
+        except BridgeError as exc:
+            outcomes.append(str(exc))
+    threads = [threading.Thread(target=run, args=(t, 'approve' if i % 2 else 'reject'))
+               for i, t in enumerate(tokens)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    decided = [o for o in outcomes if o in ('APPROVED', 'REJECTED')]
+    assert len(decided) == 1 and outcomes.count('action already decided') == 7
+    assert [e['action_type'] for e in b.chain.entries()].count('bridge.decision') == 1
+    assert b.chain.verify().ok
+
+
+def test_expiry_is_rechecked_inside_the_lock(tmp_path, monkeypatch):
+    clock = Clock()
+    b = make(tmp_path, clock=clock)
+    token, _ = b.issue('demo-1', PAYLOAD)
+    real = b.check
+
+    def slow_check(t):
+        claims = real(t)
+        clock.now += TTL_SECONDS          # expires while waiting for the lock
+        return claims
+    monkeypatch.setattr(b, 'check', slow_check)
+    with pytest.raises(BridgeError, match='expired'):
+        b.decide(token, 'approve')
+    assert b.decision_for('demo-1') is None
+
+
+def test_failed_record_is_not_a_decision_and_token_stays_unused(tmp_path, monkeypatch):
+    from axiom_agent import audit_chain as ac
+    b = make(tmp_path)
+    token, _ = b.issue('demo-1', PAYLOAD)
+
+    def broken(fd):
+        raise OSError('injected fsync failure')
+    monkeypatch.setattr(ac.os, 'fsync', broken)
+    with pytest.raises(BridgeError, match='not recorded'):
+        b.decide(token, 'approve')
+    monkeypatch.undo()
+    assert b.decision_for('demo-1') is None
+    assert b.chain.verify().ok
+    assert b.decide(token, 'approve')['article_checks'] == {'III': 'APPROVED'}
+    with pytest.raises(BridgeError, match='replay'):
+        b.decide(token, 'approve')
+
+
+def test_unrecordable_refusal_still_refuses(tmp_path, monkeypatch):
+    b = make(tmp_path)
+
+    def broken(*a, **k):
+        raise AuditError('disk full')
+    monkeypatch.setattr(b.chain, 'append', broken)
+    with pytest.raises(BridgeError, match='malformed'):
+        b.decide('junk', 'approve')
+
+
+@pytest.mark.parametrize('decision, payload_hash, reason', [
+    (['approve'], None, 'approve or reject'),
+    ({'x': 1}, None, 'approve or reject'),
+    ('approve', 'é' * 64, 'payload_hash must be'),
+    ('approve', 123, 'payload_hash must be'),
+])
+def test_wrong_types_are_refused_and_recorded_not_crashing(tmp_path, decision, payload_hash, reason):
+    b = make(tmp_path)
+    token, _ = b.issue('demo-1', PAYLOAD)
+    with pytest.raises(BridgeError, match=reason):
+        b.decide(token, decision, payload_hash=payload_hash)
+    assert last(b)['action_type'] == 'bridge.refused'
+    body = json.dumps({'token': token, 'decision': decision, 'payload_hash': payload_hash}).encode()
+    with pytest.raises(BridgeError, match=reason):
+        b.handle_callback(body)
+
+
+def test_every_callback_refusal_is_recorded(tmp_path):
+    b = make(tmp_path)
+    for bad in (b'x' * 5000, 'str', b'{nope', b'[]', b'{"token":"t","decision":"approve","extra":1}'):
+        before = len(b.chain.entries())
+        with pytest.raises(BridgeError):
+            b.handle_callback(bad)
+        assert len(b.chain.entries()) == before + 1
+        assert last(b)['action_type'] == 'bridge.refused'
+
+
+def test_no_token_is_sent_when_the_chain_does_not_verify(tmp_path, server):
+    b = make(tmp_path, env={'AXIOM_APPROVAL_WEBHOOK_URL': server})
+    b.chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+    b.chain.path.write_bytes(b.chain.path.read_bytes().replace(b'PASS', b'PASX'))
+    with pytest.raises(BridgeError, match='no token is sent'):
+        b.notify_held('demo-1', PAYLOAD, 'cli:x')
+    assert Recorder.bodies == []
+
+
+def test_environment_proxies_are_ignored(tmp_path, server, monkeypatch):
+    for name in ('http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY'):
+        monkeypatch.setenv(name, 'http://127.0.0.1:9')     # a proxy that would capture the token
+    monkeypatch.delenv('no_proxy', raising=False)
+    monkeypatch.delenv('NO_PROXY', raising=False)
+    b = make(tmp_path, env={'AXIOM_APPROVAL_WEBHOOK_URL': server})
+    assert b.notify_held('demo-1', PAYLOAD, 'cli:x')['evidence_ref'].endswith('outcome:sent')
+    assert len(Recorder.bodies) == 1
+
+
+def test_decision_lookup_in_an_unsafe_state_dir_is_none(tmp_path):
+    (tmp_path / 'real').mkdir()
+    b = make(tmp_path / 'real')
+    token, _ = b.issue('demo-1', PAYLOAD)
+    b.decide(token, 'approve')
+    home = tmp_path / 'home'
+    home.mkdir()
+    (home / 'axiom').symlink_to(tmp_path / 'real' / 'axiom')
+    assert Bridge(home).decision_for('demo-1') is None

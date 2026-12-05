@@ -2,13 +2,14 @@
 
 Hermes approval hooks are observers: they cannot approve, deny or delay a command.
 So these hooks record each approval request and response in the audit chain and,
-when a webhook is configured, send the held action to the bridge. A bridge decision
+when a webhook is configured, queue the held action for the bridge. A bridge decision
 is recorded and can be read back with decision_for(); it does not answer Hermes's
 own approval prompt.
 """
 import hashlib
 import os
 from pathlib import Path
+import queue
 import re
 import shlex
 import threading
@@ -20,6 +21,7 @@ USAGE = ('Usage: /axiom verify | export --format jsonl|csv|html [--verify] | '
          'bridge status | bridge init | bridge issue <action_id> <payload_sha256> | '
          'bridge decide <token> approve|reject [<payload_sha256>]')
 _NAME = re.compile(r'[^A-Za-z0-9_.-]+')
+QUEUE_SIZE = 32
 
 
 def action_id_for(kwargs: dict) -> str:
@@ -29,12 +31,42 @@ def action_id_for(kwargs: dict) -> str:
     return 'apr-' + hashlib.sha256('\x1f'.join(parts).encode('utf-8', 'replace')).hexdigest()[:20]
 
 
+class Notifier:
+    """One daemon worker and a bounded queue; a full queue drops the job (recorded)."""
+
+    def __init__(self, size=QUEUE_SIZE):
+        self.jobs = queue.Queue(maxsize=size)
+        self.started = False
+        self.guard = threading.Lock()
+
+    def submit(self, job) -> bool:
+        try:
+            self.jobs.put_nowait(job)
+        except queue.Full:
+            return False
+        with self.guard:
+            if not self.started:
+                threading.Thread(target=self._run, name='axiom-bridge-notify', daemon=True).start()
+                self.started = True
+        return True
+
+    def _run(self):
+        while True:
+            job = self.jobs.get()
+            try:
+                job()
+            except Exception:
+                pass  # Each outcome is already recorded by the bridge; never kill the worker.
+            finally:
+                self.jobs.task_done()
+
+
 class AuditService:
-    def __init__(self, ctx, home, *, environ=None, spawn=None):
+    def __init__(self, ctx, home, *, environ=None, notifier=None):
         self.ctx = ctx
         self.home = home
         self.environ = os.environ if environ is None else environ
-        self.spawn = spawn or _spawn
+        self.notifier = notifier or Notifier()
 
     def _chain(self):
         return AuditChain(self.home())
@@ -65,9 +97,10 @@ class AuditService:
         payload_hash = hashlib.sha256(str(kwargs.get('command') or '').encode(
             'utf-8', 'replace')).hexdigest()
         label = f"{kwargs.get('surface') or 'unknown'}:{kwargs.get('pattern_key') or 'unknown'}"
+        chain = self._chain()
         try:
-            self._chain().append(self._actor(), 'approval.requested', {'III': 'HELD'},
-                                 f'action:{action_id};payload:{payload_hash}')
+            chain.append(self._actor(), 'approval.requested', {'III': 'HELD'},
+                         f'action:{action_id};payload:{payload_hash}')
         except AuditError:
             return None  # Unwritable chain: no notification goes out unrecorded.
         bridge = self._bridge()
@@ -76,7 +109,12 @@ class AuditService:
                 return None
         except BridgeError:
             return None
-        self.spawn(lambda: _quiet(bridge.notify_held, action_id, payload_hash, label))
+        if not self.notifier.submit(lambda: bridge.notify_held(action_id, payload_hash, label)):
+            try:
+                chain.append('operator', 'bridge.notify', {'III': 'HELD'},
+                             f'action:{action_id};payload:{payload_hash};outcome:dropped-queue-full')
+            except AuditError:
+                pass
         return None
 
     def on_approval_response(self, **kwargs):
@@ -145,7 +183,7 @@ class AuditService:
         bridge = self._bridge()
         if args in ([], ['status']):
             return '\n'.join((f'Key: {bridge.key_status()}',
-                              f'Webhook ({"AXIOM_APPROVAL_WEBHOOK_URL"}): {bridge.webhook_status()}',
+                              f'Webhook (AXIOM_APPROVAL_WEBHOOK_URL): {bridge.webhook_status()}',
                               f'Token TTL: {TTL_SECONDS // 60} minutes, single use'))
         if args == ['init']:
             return bridge.init_key()
@@ -157,14 +195,3 @@ class AuditService:
             return (f"Recorded {entry['article_checks']['III']} as audit seq {entry['seq']} "
                     f"({entry['evidence_ref'].split(';')[0]})")
         return USAGE
-
-
-def _quiet(fn, *args):
-    try:
-        fn(*args)
-    except (AuditError, BridgeError):
-        pass
-
-
-def _spawn(fn):
-    threading.Thread(target=fn, name='axiom-bridge-notify', daemon=True).start()

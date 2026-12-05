@@ -6,9 +6,12 @@ the genesis entry). Any edit, insertion, deletion or reorder breaks the walk fro
 genesis. Truncating the newest entries can only be caught against a head hash kept
 somewhere else, so every verify reports the head hash for the auditor to record.
 
-Fail closed: invalid input, a corrupt chain head or an unsafe state path raises
-AuditError and nothing is written.
+Fail closed: invalid input, a chain that does not verify, an unsafe state path or a
+failed write raises AuditError, and nothing (or nothing partial) is left recorded.
+All state is reached through one pinned, owner-checked 0700 directory descriptor;
+every file is checked for type, owner and private mode on the opened descriptor.
 """
+from contextlib import contextmanager
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -34,6 +37,8 @@ _HEX64 = re.compile(r'[0-9a-f]{64}\Z')
 _TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z\Z')
 MAX_LINE = 4096
 CHAIN_FILE = 'audit_chain.jsonl'
+LOCK_FILE = 'audit_chain.lock'
+_OPEN = os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0)
 
 
 class AuditError(Exception):
@@ -68,20 +73,76 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
 
-def state_dir(home) -> Path:
-    """Return ``<home>/axiom``, creating it 0700. A symlinked or foreign dir is refused."""
-    path = Path(home) / 'axiom'
-    try:
-        os.mkdir(path, 0o700)
-    except FileExistsError:
-        pass
-    except OSError as exc:
-        raise AuditError(f'state directory unavailable ({exc.__class__.__name__})') from None
-    info = os.lstat(path)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-        raise AuditError('state directory is not a directory owned by this user')
-    return path
+# ---- private state directory and files -----------------------------------------------
 
+def _private(fd: int, what: str, *, directory=False, exact=None) -> int:
+    info = os.fstat(fd)
+    kind = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    mode = stat.S_IMODE(info.st_mode)
+    if (not kind or info.st_uid != os.getuid() or mode & 0o077
+            or (exact is not None and mode != exact)):
+        os.close(fd)
+        shape = 'directory' if directory else 'regular file'
+        need = f'mode {exact:04o}' if exact is not None else 'no group or other access'
+        raise AuditError(f'{what} must be a private {shape} owned by this user ({need})')
+    return fd
+
+
+def open_state_dir(home, *, create: bool) -> int | None:
+    """Pinned descriptor for <home>/axiom (0700, owned, not a symlink); None if absent."""
+    path = Path(home) / 'axiom'
+    if create:
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise AuditError(f'state directory unavailable ({exc.__class__.__name__})') from None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | _OPEN)
+    except FileNotFoundError:
+        if create:
+            raise AuditError('state directory unavailable (FileNotFoundError)') from None
+        return None
+    except OSError as exc:
+        raise AuditError(f'state directory unavailable or a symlink ({exc.__class__.__name__})') from None
+    return _private(fd, 'state directory', directory=True)
+
+
+def open_private(dir_fd: int, name: str, flags: int, *, exact=None) -> int | None:
+    """Open a file inside the state directory; None if absent and not created."""
+    for attempt in range(5):
+        try:
+            fd = os.open(name, flags | _OPEN, 0o600, dir_fd=dir_fd)
+            break
+        except FileNotFoundError:
+            # A concurrent O_CREAT of the same name can report ENOENT on macOS; retry.
+            if not flags & os.O_CREAT:
+                return None
+        except OSError as exc:
+            raise AuditError(f'{name} unavailable or a symlink ({exc.__class__.__name__})') from None
+    else:
+        raise AuditError(f'{name} could not be created')
+    return _private(fd, name, exact=exact)
+
+
+def read_all(fd: int) -> bytes:
+    chunks = []
+    while chunk := os.read(fd, 1 << 16):
+        chunks.append(chunk)
+    return b''.join(chunks)
+
+
+def write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError('short write')
+        view = view[written:]
+
+
+# ---- verification ---------------------------------------------------------------------
 
 def _validate(actor, action_type, article_checks, evidence_ref):
     if not isinstance(actor, str) or not _ACTOR.match(actor):
@@ -125,71 +186,92 @@ def _parse(line: bytes):
         return None
 
 
-def _open_read(path: Path):
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise AuditError(f'audit chain unreadable ({exc.__class__.__name__})') from None
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        os.close(fd)
-        raise AuditError('audit chain is not a regular file')
-    return os.fdopen(fd, 'rb')
-
-
-def iter_lines(path: Path):
-    handle = _open_read(path)
-    if handle is None:
-        return
-    with handle:
-        for raw in handle:
-            yield raw
-
-
-def verify(path) -> VerifyResult:
-    """Walk the chain from genesis; stop at the first entry that does not link."""
+def verify_bytes(data: bytes) -> VerifyResult:
+    """Walk a chain snapshot from genesis; stop at the first entry that does not link."""
     prev, count = GENESIS, 0
-    try:
-        for raw in iter_lines(Path(path)):
-            seq = count + 1
-            if not raw.endswith(b'\n') or len(raw) > MAX_LINE:
-                return VerifyResult(False, count, seq, 'incomplete or oversized line', prev)
-            entry = _parse(raw[:-1])
-            reason = 'not valid JSON' if entry is None else _check_entry(entry, seq, prev)
-            if reason:
-                return VerifyResult(False, count, seq, reason, prev)
-            if canonical(entry) + b'\n' != raw:
-                return VerifyResult(False, count, seq, 'line is not in canonical form', prev)
-            prev, count = entry['entry_hash'], seq
-    except AuditError as exc:
-        return VerifyResult(False, count, count + 1, str(exc), prev)
+    for raw in data.splitlines(keepends=True):
+        seq = count + 1
+        if not raw.endswith(b'\n') or len(raw) > MAX_LINE:
+            return VerifyResult(False, count, seq, 'incomplete or oversized line', prev)
+        entry = _parse(raw[:-1])
+        reason = 'not valid JSON' if entry is None else _check_entry(entry, seq, prev)
+        if reason:
+            return VerifyResult(False, count, seq, reason, prev)
+        if canonical(entry) + b'\n' != raw:
+            return VerifyResult(False, count, seq, 'line is not in canonical form', prev)
+        prev, count = entry['entry_hash'], seq
     return VerifyResult(True, count, None, '', prev)
 
 
-def _read_head(path: Path):
-    """Return (seq, hash) of the last entry after checking that entry's own hash."""
-    handle = _open_read(path)
-    if handle is None:
-        return 0, GENESIS
-    with handle:
-        size = handle.seek(0, os.SEEK_END)
-        if size == 0:
-            return 0, GENESIS
-        start = max(0, size - MAX_LINE - 1)
-        handle.seek(start)
-        tail = handle.read()
-    if not tail.endswith(b'\n'):
-        raise AuditError('chain head is incomplete; run /axiom verify')
-    lines = tail[:-1].split(b'\n')
-    if start and len(lines) < 2:
-        raise AuditError('chain head is oversized; run /axiom verify')
-    entry = _parse(lines[-1])
-    if (entry is None or tuple(sorted(entry)) != tuple(sorted(FIELDS))
-            or type(entry['seq']) is not int or entry['seq'] < 1
-            or compute_hash(entry) != entry['entry_hash']):
-        raise AuditError('chain head is corrupt; run /axiom verify')
-    return entry['seq'], entry['entry_hash']
+def entries_from(data: bytes) -> list:
+    """Parsed entries of a snapshot, in order; stops at the first unparsable line."""
+    out = []
+    for raw in data.splitlines():
+        entry = _parse(raw)
+        if not isinstance(entry, dict):
+            break
+        out.append(entry)
+    return out
+
+
+def verify(path) -> VerifyResult:
+    """Verify a chain file anywhere (for example an exported copy)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | _OPEN)
+    except FileNotFoundError:
+        return VerifyResult(True, 0)
+    except OSError as exc:
+        return VerifyResult(False, 0, 1, f'unreadable ({exc.__class__.__name__})')
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return VerifyResult(False, 0, 1, 'not a regular file')
+        return verify_bytes(read_all(fd))
+    finally:
+        os.close(fd)
+
+
+# ---- the chain ------------------------------------------------------------------------
+
+class Transaction:
+    """A locked, verified snapshot of the chain that only the lock holder may extend."""
+
+    def __init__(self, dir_fd: int, data: bytes):
+        self.dir_fd = dir_fd
+        self.data = data
+        self.result = verify_bytes(data)
+
+    def entries(self) -> list:
+        return entries_from(self.data)
+
+    def append(self, actor, action_type, article_checks, evidence_ref, *, timestamp=None) -> dict:
+        _validate(actor, action_type, article_checks, evidence_ref)
+        if not self.result.ok:
+            raise AuditError(f'chain does not verify ({self.result.line()}); refusing to extend it')
+        entry = {'seq': self.result.count + 1, 'timestamp_utc': timestamp or utc_now(),
+                 'actor': actor, 'action_type': action_type,
+                 'article_checks': dict(article_checks), 'evidence_ref': evidence_ref,
+                 'prev_hash': self.result.head}
+        entry['entry_hash'] = compute_hash(entry)
+        line = canonical(entry) + b'\n'
+        if len(line) > MAX_LINE:
+            raise AuditError('entry is too large')
+        fd = open_private(self.dir_fd, CHAIN_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+        try:
+            size = os.fstat(fd).st_size
+            if size != len(self.data):
+                raise AuditError('chain changed outside the lock; refusing')
+            try:
+                write_all(fd, line)
+                os.fsync(fd)
+            except OSError as exc:
+                # Roll back so a failed commit can never be read as a record.
+                os.ftruncate(fd, size)
+                raise AuditError(f'write failed ({exc.__class__.__name__}); nothing recorded') from None
+        finally:
+            os.close(fd)
+        self.data += line
+        self.result = VerifyResult(True, entry['seq'], None, '', entry['entry_hash'])
+        return entry
 
 
 class AuditChain:
@@ -200,50 +282,49 @@ class AuditChain:
     def path(self) -> Path:
         return Path(self.home) / 'axiom' / CHAIN_FILE
 
+    @contextmanager
+    def transaction(self, *, create=True):
+        """Exclusive lock shared by every writer (hooks and bridge), with a verified snapshot.
+        Yields None when create is False and no state directory exists yet."""
+        dir_fd = open_state_dir(self.home, create=create)
+        if dir_fd is None:
+            yield None
+            return
+        try:
+            lock_fd = open_private(dir_fd, LOCK_FILE, os.O_RDWR | os.O_CREAT)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                fd = open_private(dir_fd, CHAIN_FILE, os.O_RDONLY)
+                data = b''
+                if fd is not None:
+                    try:
+                        data = read_all(fd)
+                    finally:
+                        os.close(fd)
+                yield Transaction(dir_fd, data)
+            finally:
+                os.close(lock_fd)
+        finally:
+            os.close(dir_fd)
+
     def append(self, actor, action_type, article_checks, evidence_ref, *, timestamp=None) -> dict:
         _validate(actor, action_type, article_checks, evidence_ref)
-        directory = state_dir(self.home)
-        try:
-            lock_fd = os.open(directory / 'audit_chain.lock',
-                              os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-        except OSError as exc:
-            raise AuditError(f'audit lock unavailable ({exc.__class__.__name__})') from None
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            seq, prev = _read_head(directory / CHAIN_FILE)
-            entry = {'seq': seq + 1, 'timestamp_utc': timestamp or utc_now(), 'actor': actor,
-                     'action_type': action_type, 'article_checks': dict(article_checks),
-                     'evidence_ref': evidence_ref, 'prev_hash': prev}
-            entry['entry_hash'] = compute_hash(entry)
-            line = canonical(entry) + b'\n'
-            if len(line) > MAX_LINE:
-                raise AuditError('entry is too large')
-            try:
-                fd = os.open(directory / CHAIN_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT
-                             | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-            except OSError as exc:
-                raise AuditError(f'audit chain unwritable ({exc.__class__.__name__})') from None
-            try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise AuditError('audit chain is not a regular file')
-                os.write(fd, line)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            return entry
-        finally:
-            os.close(lock_fd)
+        with self.transaction() as tx:
+            return tx.append(actor, action_type, article_checks, evidence_ref, timestamp=timestamp)
 
-    def entries(self):
-        """Parsed entries in file order; stops at the first unparsable line."""
-        for raw in iter_lines(self.path):
-            entry = _parse(raw.rstrip(b'\n'))
-            if not isinstance(entry, dict):
-                return
-            yield entry
+    def snapshot(self) -> bytes:
+        """One consistent read of the chain, taken under the writers' lock."""
+        with self.transaction(create=False) as tx:
+            return b'' if tx is None else tx.data
+
+    def entries(self) -> list:
+        return entries_from(self.snapshot())
 
     def verify(self) -> VerifyResult:
-        return verify(self.path)
+        try:
+            return verify_bytes(self.snapshot())
+        except AuditError as exc:
+            return VerifyResult(False, 0, 1, str(exc))
 
 
 # ---- exports -------------------------------------------------------------------------
@@ -256,9 +337,10 @@ def _cell(value) -> str:
     return "'" + text if text[:1] in ('=', '+', '-', '@', '\t', '\r') else text
 
 
-def render(entries, fmt: str, result: VerifyResult) -> str:
+def render(data: bytes, fmt: str, result: VerifyResult) -> str:
     if fmt == 'jsonl':
-        return ''.join(canonical(entry).decode('ascii') + '\n' for entry in entries)
+        return data.decode('ascii', 'replace')
+    entries = entries_from(data)
     if fmt == 'csv':
         out = io.StringIO()
         writer = csv.writer(out, lineterminator='\n')
@@ -275,7 +357,8 @@ def render(entries, fmt: str, result: VerifyResult) -> str:
                 'body{font:13px ui-monospace,Menlo,monospace;margin:24px;color:#111}'
                 'table{border-collapse:collapse;font-variant-numeric:tabular-nums}'
                 'td,th{border:1px solid #ccc;padding:4px 6px;text-align:left;vertical-align:top}'
-                'td:nth-child(7),td:nth-child(8){word-break:break-all;max-width:18ch}'
+                'td:nth-child(6){word-break:break-all;max-width:48ch}'
+                'td:nth-child(7),td:nth-child(8){word-break:break-all;max-width:16ch;font-size:11px}'
                 '.ok{color:#15803D}.bad{color:#D9381E}</style></head><body>\n'
                 '<h1>Axiom audit chain</h1>\n'
                 f'<p class="{status}">{html.escape(result.line())}</p>\n'
@@ -286,23 +369,37 @@ def render(entries, fmt: str, result: VerifyResult) -> str:
 
 
 def export(chain: AuditChain, fmt: str, *, require_valid: bool, now=None) -> tuple[Path | None, VerifyResult]:
-    """Write an export under <home>/axiom/exports. With require_valid a broken chain writes nothing."""
+    """Verify and render one snapshot into <home>/axiom/exports. With require_valid a
+    chain that does not verify writes nothing."""
     if fmt not in ('jsonl', 'csv', 'html'):
         raise AuditError('format must be jsonl, csv or html')
-    result = chain.verify()
+    data = chain.snapshot()
+    result = verify_bytes(data)
     if require_valid and not result.ok:
         return None, result
-    text = render(list(chain.entries()), fmt, result)
-    out_dir = state_dir(chain.home) / 'exports'
+    text = render(data, fmt, result)
+    dir_fd = open_state_dir(chain.home, create=True)
     try:
-        os.mkdir(out_dir, 0o700)
-    except FileExistsError:
-        pass
-    if not stat.S_ISDIR(os.lstat(out_dir).st_mode):
-        raise AuditError('exports path is not a directory')
-    stamp = (now or datetime.now(timezone.utc)).strftime('%Y%m%dT%H%M%S%fZ')
-    target = out_dir / f'audit-{stamp}.{fmt}'
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-        handle.write(text)
-    return target, result
+        try:
+            os.mkdir('exports', 0o700, dir_fd=dir_fd)
+        except FileExistsError:
+            pass
+        try:
+            out_fd = os.open('exports', os.O_RDONLY | os.O_DIRECTORY | _OPEN, dir_fd=dir_fd)
+        except OSError as exc:
+            raise AuditError(f'exports path is not a directory ({exc.__class__.__name__})') from None
+        _private(out_fd, 'exports directory', directory=True)
+        try:
+            stamp = (now or datetime.now(timezone.utc)).strftime('%Y%m%dT%H%M%S%fZ')
+            name = f'audit-{stamp}.{fmt}'
+            fd = open_private(out_fd, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            try:
+                write_all(fd, text.encode('utf-8'))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(out_fd)
+    finally:
+        os.close(dir_fd)
+    return Path(chain.home) / 'axiom' / 'exports' / name, result

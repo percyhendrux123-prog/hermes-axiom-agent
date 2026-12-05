@@ -92,9 +92,13 @@ line per entry:
 | `prev_hash` | the previous entry's `entry_hash`; `"0" * 64` for the first entry |
 | `entry_hash` | SHA-256 of the entry's canonical JSON (sorted keys, no spaces), without `entry_hash` |
 
-Appends are serialised with a file lock. A write is refused, and nothing is
-recorded, when the input is invalid, the newest entry fails its own hash, or a
-state path is a symlink or not a regular file.
+Every writer (the approval hooks and the bridge) takes one exclusive file lock,
+re-verifies the whole chain, and only then appends; a short or failed write is
+rolled back before the lock is released. A write is refused, and nothing is
+recorded, when the input is invalid, the chain does not verify, or a state path
+is a symlink, not owned by you, or readable by group or others (the directory
+must be 0700-private, files 0600-private). A chain that does not verify is never
+extended: fix or archive it first.
 
 ```text
 /axiom verify
@@ -118,25 +122,33 @@ top. With `--verify` a chain that does not verify is not exported.
 ### Approval bridge
 
 `/axiom bridge init` creates `<HERMES_HOME>/axiom/bridge.key`: 32 random bytes,
-mode 0600. The key is never printed, logged or sent. A key that is not a 0600
+mode 0600, written and synced under a temporary name and only then linked into
+place, so the key name never points at a partial file. The key is never printed,
+logged or sent. A key that is not a 0600
 regular file owned by you, or has the wrong length, is refused and every bridge
 action fails.
 
 Tokens are `base64url(claims).hex(HMAC-SHA256(key, "axiom-bridge-v1." + claims))`.
 Claims are the action id, the SHA-256 of the payload, an expiry 15 minutes out
-and a random nonce. A decision is accepted only when the signature matches, the
-token has not expired, its nonce has not been used, the payload hash (when given)
-still matches, the audit chain verifies, and that action has no earlier decision.
-Then it is written to the audit chain as `bridge.decision` by `owner`. Every
-refusal is written as `bridge.refused`. If the decision cannot be recorded it is
-reported as not approved.
+and a random nonce. The token is a **bearer capability**: the HMAC proves this
+host issued it for that action and payload, not who answered, so send it only to
+a channel you control. A decision is accepted only when the signature matches,
+the token has not expired, the payload hash (when given) still matches, and,
+inside the chain lock, the token is still unexpired, the chain verifies, its
+nonce is not already recorded, and that action has no earlier decision (bridge
+or local Hermes answer). Then it is written to the chain as `bridge.decision` by
+`owner`; the used nonce lives only in that record, so there is no separate store
+to corrupt. Every refusal is written as `bridge.refused`. A decision that cannot
+be recorded is reported as not approved and leaves no record.
 
 When `AXIOM_APPROVAL_WEBHOOK_URL` is set (https, or http to loopback only, with
-no credentials in the URL), each Hermes approval prompt is POSTed there in a
-background thread as compact JSON: action id, a short label
-(`<surface>:<pattern>`), payload hash, expiry, token, the two decisions and the
-chain head. The raw command is not sent. Redirects are refused. The outcome is
-recorded as `bridge.notify`.
+no credentials in the URL), each Hermes approval prompt is queued (one worker
+thread, at most 32 waiting; a full queue is recorded as dropped) and POSTed as
+compact JSON: action id, a short label (`<surface>:<pattern>`), payload hash,
+expiry, token, the two decisions and the chain head. The raw command is not
+sent. No token is sent while the chain does not verify. Environment proxies are
+ignored and redirects refused, so the token goes only to the configured URL. The
+outcome is recorded as `bridge.notify`.
 
 The approval channel answers with `{"token": ..., "decision": "approve"|"reject"}`.
 `Bridge.handle_callback(body)` verifies that JSON; the dashboard route will call
@@ -152,8 +164,8 @@ hooks; `/axiom` keeps working.
 
 **What the bridge does not do.** Hermes approval hooks are observers: they
 cannot approve, deny or delay a command, and plugins have no public API to
-answer Hermes's own approval prompt. A bridge decision is a signed record that
-other enforcers can read with `Bridge.decision_for(action_id)`; it does not
+answer Hermes's own approval prompt. A bridge decision is a recorded,
+token-authorized answer that other enforcers can read with `Bridge.decision_for(action_id)`; it does not
 release or stop the command Hermes is asking about. Hermes's own prompt still
 decides that, and a bridge decision after a local answer is refused.
 

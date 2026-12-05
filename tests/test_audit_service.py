@@ -25,10 +25,27 @@ class Ctx:
         return self.settings.get(name, default)
 
 
-def service(tmp_path, env=None, ctx=None, spawned=None):
+class Inline:
+    """Runs each job at once; records what was submitted."""
+
+    def __init__(self, runs, accept=True):
+        self.runs, self.accept = runs, accept
+
+    def submit(self, job):
+        if not self.accept:
+            return False
+        self.runs.append(job)
+        try:
+            job()
+        except Exception:
+            pass
+        return True
+
+
+def service(tmp_path, env=None, ctx=None, spawned=None, accept=True):
     runs = spawned if spawned is not None else []
     return AuditService(ctx or Ctx(), lambda: tmp_path, environ=env or {},
-                        spawn=lambda fn: (runs.append(fn), fn()))
+                        notifier=Inline(runs, accept))
 
 
 def entries(tmp_path):
@@ -67,6 +84,7 @@ def test_response_mapping(tmp_path, extra, actor, result):
 def test_kanban_worker_actor_uses_profile_name(tmp_path):
     home = tmp_path / 'profiles' / 'demo worker'
     home.mkdir(parents=True)
+    home.chmod(0o700)
     service(home, env={'HERMES_KANBAN_TASK': 't_demo'}).on_approval_request(**REQUEST)
     assert entries(home)[0]['actor'] == 'worker:demo-worker'
     service(tmp_path, env={'HERMES_KANBAN_TASK': 't_demo'}).on_approval_request(**REQUEST)
@@ -117,12 +135,48 @@ def test_notify_failure_in_background_is_swallowed(tmp_path):
     assert [e['action_type'] for e in entries(tmp_path)] == ['approval.requested']
 
 
-def test_default_spawn_runs_in_a_daemon_thread(tmp_path):
+def test_notifier_is_one_bounded_worker_that_survives_errors():
     import threading
-    from axiom_agent import audit_service
-    done = threading.Event()
-    audit_service._spawn(done.set)
+    from axiom_agent.audit_service import Notifier
+    gate, done = threading.Event(), threading.Event()
+    notifier = Notifier(size=2)
+
+    def boom():
+        raise RuntimeError('job failed')
+    assert notifier.submit(lambda: gate.wait(2))
+    assert notifier.submit(boom)
+    assert notifier.submit(done.set)
+    assert not notifier.submit(done.set)          # queue full: dropped, caller is told
+    gate.set()
     assert done.wait(2)
+    notifier.jobs.join()
+    assert sum(t.name == 'axiom-bridge-notify' for t in threading.enumerate()) >= 1
+    assert notifier.started
+
+
+def test_full_queue_is_recorded_not_sent(tmp_path):
+    runs = []
+    service(tmp_path, env={'AXIOM_APPROVAL_WEBHOOK_URL': 'https://hooks.example.test/'},
+            spawned=runs, accept=False).on_approval_request(**REQUEST)
+    assert runs == []
+    assert entries(tmp_path)[-1]['evidence_ref'].endswith('outcome:dropped-queue-full')
+
+
+def test_full_queue_record_failure_is_quiet(tmp_path, monkeypatch):
+    calls = []
+    real = AuditChain.append
+
+    def second_fails(self, *a, **k):
+        calls.append(a)
+        if len(calls) > 1:
+            from axiom_agent.audit_chain import AuditError
+            raise AuditError('disk full')
+        return real(self, *a, **k)
+    monkeypatch.setattr(AuditChain, 'append', second_fails)
+    svc = service(tmp_path, env={'AXIOM_APPROVAL_WEBHOOK_URL': 'https://hooks.example.test/'},
+                  accept=False)
+    assert svc.on_approval_request(**REQUEST) is None
+    assert len(entries(tmp_path)) == 1
 
 
 def test_command_verify_and_usage(tmp_path):

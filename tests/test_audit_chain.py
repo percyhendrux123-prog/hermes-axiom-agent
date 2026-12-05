@@ -39,14 +39,6 @@ def test_state_files_are_private(tmp_path):
     assert stat.S_IMODE(os.stat(chain.path).st_mode) == 0o600
 
 
-def test_empty_and_missing_chain_verify_as_zero(tmp_path):
-    assert verify(tmp_path / 'nope.jsonl').line() == 'VALID (0 records verified)'
-    (tmp_path / 'axiom').mkdir()
-    (tmp_path / 'axiom' / 'audit_chain.jsonl').write_bytes(b'')
-    assert AuditChain(tmp_path).verify().count == 0
-    assert AuditChain(tmp_path).append('owner', 'demo.first', {'I': 'PASS'}, 'demo:x')['seq'] == 1
-
-
 @pytest.mark.parametrize('position', range(0, 400, 7))
 def test_any_single_byte_tamper_fails_verification(tmp_path, position):
     chain = fill(tmp_path, 3)
@@ -97,7 +89,7 @@ def test_deleted_and_reordered_entries_are_caught(tmp_path):
 ])
 def test_schema_breaks_are_named(tmp_path, mutate, reason):
     chain = fill(tmp_path, 1)
-    entry = next(chain.entries())
+    entry = chain.entries()[0]
     mutate(entry)
     chain.path.write_bytes(ac.canonical(entry) + b'\n')
     assert chain.verify().reason == reason
@@ -109,7 +101,7 @@ def test_schema_breaks_are_named(tmp_path, mutate, reason):
 ])
 def test_rehashed_invalid_values_are_named(tmp_path, field, value, reason):
     chain = fill(tmp_path, 1)
-    entry = next(chain.entries())
+    entry = chain.entries()[0]
     entry[field] = value
     entry['entry_hash'] = ac.compute_hash(entry)
     chain.path.write_bytes(ac.canonical(entry) + b'\n')
@@ -118,29 +110,13 @@ def test_rehashed_invalid_values_are_named(tmp_path, field, value, reason):
 
 def test_noncanonical_incomplete_and_garbage_lines(tmp_path):
     chain = fill(tmp_path, 1)
-    entry = next(chain.entries())
+    entry = chain.entries()[0]
     chain.path.write_text(json.dumps(entry) + '\n')
     assert chain.verify().reason == 'line is not in canonical form'
     chain.path.write_bytes(ac.canonical(entry))
     assert chain.verify().reason == 'incomplete or oversized line'
     chain.path.write_bytes(b'\xff\xfe\n')
     assert chain.verify().reason == 'not valid JSON'
-
-
-def test_append_refuses_a_corrupt_or_incomplete_head(tmp_path):
-    chain = fill(tmp_path, 2)
-    good = chain.path.read_bytes()
-    chain.path.write_bytes(good + b'{"seq":3}\n')
-    with pytest.raises(AuditError, match='corrupt'):
-        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
-    chain.path.write_bytes(good[:-1])
-    with pytest.raises(AuditError, match='incomplete'):
-        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
-    chain.path.write_bytes(good + b'x' * (ac.MAX_LINE + 10) + b'\n')
-    with pytest.raises(AuditError, match='oversized'):
-        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
-    chain.path.write_bytes(good)
-    assert chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')['seq'] == 3
 
 
 @pytest.mark.parametrize('args', [
@@ -166,64 +142,6 @@ def test_oversized_entry_is_refused(tmp_path, monkeypatch):
     monkeypatch.setattr(ac, 'MAX_LINE', 100)
     with pytest.raises(AuditError, match='too large'):
         AuditChain(tmp_path).append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
-
-
-def test_unsafe_state_paths_fail_closed(tmp_path):
-    (tmp_path / 'real').mkdir()
-    (tmp_path / 'axiom').symlink_to(tmp_path / 'real')
-    with pytest.raises(AuditError, match='not a directory owned'):
-        AuditChain(tmp_path).append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
-    with pytest.raises(AuditError, match='unavailable'):
-        AuditChain(tmp_path / 'missing' / 'deeper').append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
-
-
-def test_non_regular_chain_file_fails_closed(tmp_path):
-    (tmp_path / 'axiom').mkdir()
-    os.mkfifo(tmp_path / 'axiom' / 'audit_chain.jsonl')
-    chain = AuditChain(tmp_path)
-    with pytest.raises(AuditError, match='regular file'):
-        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
-    assert chain.verify().reason == 'audit chain is not a regular file'
-
-
-def test_symlinked_chain_file_is_refused(tmp_path):
-    (tmp_path / 'other').mkdir()
-    fill(tmp_path / 'other', 1)
-    (tmp_path / 'axiom').mkdir()
-    (tmp_path / 'axiom' / 'audit_chain.jsonl').symlink_to(tmp_path / 'other' / 'axiom' / 'audit_chain.jsonl')
-    chain = AuditChain(tmp_path)
-    assert not chain.verify().ok
-    with pytest.raises(AuditError, match='unreadable'):
-        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
-
-
-def test_append_refuses_symlinked_chain_when_head_is_empty(tmp_path, monkeypatch):
-    (tmp_path / 'axiom').mkdir()
-    monkeypatch.setattr(ac, '_read_head', lambda path: (0, GENESIS))
-    (tmp_path / 'axiom' / 'audit_chain.jsonl').symlink_to(tmp_path / 'target')
-    with pytest.raises(AuditError, match='unwritable'):
-        AuditChain(tmp_path).append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
-    assert not (tmp_path / 'target').exists()
-
-
-def test_symlinked_lock_is_refused(tmp_path):
-    (tmp_path / 'axiom').mkdir()
-    (tmp_path / 'axiom' / 'audit_chain.lock').symlink_to(tmp_path / 'target')
-    with pytest.raises(AuditError, match='lock unavailable'):
-        AuditChain(tmp_path).append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
-
-
-def test_append_refuses_fifo_after_head_check(tmp_path, monkeypatch):
-    (tmp_path / 'axiom').mkdir()
-    monkeypatch.setattr(ac, '_read_head', lambda path: (0, GENESIS))
-    path = tmp_path / 'axiom' / 'audit_chain.jsonl'
-    os.mkfifo(path)
-    reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    try:
-        with pytest.raises(AuditError, match='regular file'):
-            AuditChain(tmp_path).append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
-    finally:
-        os.close(reader)
 
 
 def test_entries_stop_at_garbage(tmp_path):
@@ -272,17 +190,6 @@ def test_export_with_verify_refuses_a_tampered_chain(tmp_path):
     assert 'class="bad">TAMPERED at seq 1' in path.read_text()
 
 
-def test_export_rejects_unknown_format_and_bad_dir(tmp_path):
-    chain = fill(tmp_path, 1)
-    with pytest.raises(AuditError):
-        export(chain, 'xlsx', require_valid=False)
-    with pytest.raises(AuditError):
-        render([], 'pdf', chain.verify())
-    (tmp_path / 'axiom' / 'exports').write_text('not a dir')
-    with pytest.raises(AuditError, match='exports path'):
-        export(chain, 'csv', require_valid=False)
-
-
 def test_concurrent_appenders_keep_one_chain(tmp_path):
     import threading
     chain = AuditChain(tmp_path)
@@ -295,3 +202,185 @@ def test_concurrent_appenders_keep_one_chain(tmp_path):
     [t.start() for t in threads]
     [t.join() for t in threads]
     assert chain.verify().line() == 'VALID (40 records verified)'
+
+
+def write_private(path, data: bytes):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'wb') as handle:
+        handle.write(data)
+
+
+def test_empty_and_missing_chain_verify_as_zero(tmp_path):
+    assert verify(tmp_path / 'nope.jsonl').line() == 'VALID (0 records verified)'
+    assert AuditChain(tmp_path).verify().line() == 'VALID (0 records verified)'
+    assert not (tmp_path / 'axiom').exists()          # reading creates nothing
+    (tmp_path / 'axiom').mkdir(mode=0o700)
+    write_private(tmp_path / 'axiom' / 'audit_chain.jsonl', b'')
+    assert AuditChain(tmp_path).verify().count == 0
+    assert AuditChain(tmp_path).append('owner', 'demo.first', {'I': 'PASS'}, 'demo:x')['seq'] == 1
+
+
+@pytest.mark.parametrize('suffix', [
+    b'{"seq":3}\n',                         # corrupt head
+    None,                                   # incomplete head (newline removed)
+    b'x' * (ac.MAX_LINE + 10) + b'\n',      # oversized head
+])
+def test_append_refuses_to_extend_a_chain_that_does_not_verify(tmp_path, suffix):
+    chain = fill(tmp_path, 2)
+    good = chain.path.read_bytes()
+    chain.path.write_bytes(good[:-1] if suffix is None else good + suffix)
+    with pytest.raises(AuditError, match='does not verify'):
+        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+    chain.path.write_bytes(good)
+    assert chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')['seq'] == 3
+
+
+def test_noncanonical_head_is_not_extended(tmp_path):
+    chain = fill(tmp_path, 2)
+    lines = chain.path.read_bytes().splitlines(keepends=True)
+    entry = json.loads(lines[1])
+    chain.path.write_bytes(lines[0] + json.dumps(entry).encode() + b'\n')
+    with pytest.raises(AuditError, match='canonical'):
+        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+
+
+def test_symlinked_or_shared_state_directory_is_refused_for_read_and_write(tmp_path):
+    real = tmp_path / 'real'
+    real.mkdir()
+    fill(real, 1)
+    home = tmp_path / 'home'
+    home.mkdir()
+    (home / 'axiom').symlink_to(real / 'axiom')
+    chain = AuditChain(home)
+    with pytest.raises(AuditError, match='symlink'):
+        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+    assert not chain.verify().ok and 'symlink' in chain.verify().reason
+    other = tmp_path / 'other'
+    (other / 'axiom').mkdir(parents=True, mode=0o700)
+    (other / 'axiom').chmod(0o750)
+    with pytest.raises(AuditError, match='private directory'):
+        AuditChain(other).append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+    with pytest.raises(AuditError, match='unavailable'):
+        AuditChain(tmp_path / 'missing' / 'deeper').append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+
+
+def test_group_readable_chain_and_non_regular_files_are_refused(tmp_path):
+    chain = fill(tmp_path, 1)
+    chain.path.chmod(0o640)
+    with pytest.raises(AuditError, match='private regular file'):
+        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+    assert not chain.verify().ok
+    chain.path.unlink()
+    os.mkfifo(chain.path, 0o600)
+    with pytest.raises(AuditError, match='private regular file'):
+        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+    assert verify(chain.path).reason == 'not a regular file'
+
+
+def test_symlinked_chain_and_lock_are_refused(tmp_path):
+    (tmp_path / 'other').mkdir()
+    fill(tmp_path / 'other', 1)
+    (tmp_path / 'axiom').mkdir(mode=0o700)
+    (tmp_path / 'axiom' / 'audit_chain.jsonl').symlink_to(tmp_path / 'other' / 'axiom' / 'audit_chain.jsonl')
+    chain = AuditChain(tmp_path)
+    assert not chain.verify().ok
+    with pytest.raises(AuditError, match='symlink'):
+        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+    (tmp_path / 'axiom' / 'audit_chain.jsonl').unlink()
+    (tmp_path / 'axiom' / 'audit_chain.lock').unlink()
+    (tmp_path / 'axiom' / 'audit_chain.lock').symlink_to(tmp_path / 'target')
+    with pytest.raises(AuditError, match='lock unavailable'):
+        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+    assert not (tmp_path / 'target').exists()
+    assert verify(tmp_path / 'axiom' / 'audit_chain.lock').reason.startswith('unreadable')
+
+
+def test_failed_fsync_rolls_back_so_nothing_is_recorded(tmp_path, monkeypatch):
+    chain = fill(tmp_path, 2)
+    before = chain.path.read_bytes()
+
+    def broken(fd):
+        raise OSError('injected fsync failure')
+    monkeypatch.setattr(ac.os, 'fsync', broken)
+    with pytest.raises(AuditError, match='nothing recorded'):
+        chain.append('owner', 'demo.approve', {'III': 'APPROVED'}, 'demo:x')
+    monkeypatch.undo()
+    assert chain.path.read_bytes() == before
+    assert chain.verify().line() == 'VALID (2 records verified)'
+
+
+def test_short_writes_are_completed_and_zero_writes_roll_back(tmp_path, monkeypatch):
+    chain = fill(tmp_path, 1)
+    real = os.write
+    monkeypatch.setattr(ac.os, 'write', lambda fd, data: real(fd, bytes(data[:7])))
+    chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:short')
+    assert chain.verify().line() == 'VALID (2 records verified)'
+    before = chain.path.read_bytes()
+    monkeypatch.setattr(ac.os, 'write', lambda fd, data: 0)
+    with pytest.raises(AuditError, match='nothing recorded'):
+        chain.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:zero')
+    monkeypatch.undo()
+    assert chain.path.read_bytes() == before
+
+
+def test_change_outside_the_lock_is_refused(tmp_path):
+    chain = fill(tmp_path, 1)
+    with chain.transaction() as tx:
+        with open(chain.path, 'ab') as handle:
+            handle.write(b'sneaked\n')
+        with pytest.raises(AuditError, match='outside the lock'):
+            tx.append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+
+
+def test_transaction_without_state_dir_yields_none(tmp_path):
+    with AuditChain(tmp_path).transaction(create=False) as tx:
+        assert tx is None
+    assert AuditChain(tmp_path).entries() == []
+
+
+def test_export_reads_one_snapshot(tmp_path, monkeypatch):
+    chain = fill(tmp_path, 2)
+    calls = []
+    real = chain.snapshot
+
+    def counted():
+        calls.append(1)
+        return real()
+    monkeypatch.setattr(chain, 'snapshot', counted)
+    path, result = export(chain, 'csv', require_valid=True)
+    assert calls == [1] and result.count == 2
+    assert len(path.read_text().splitlines()) == 3
+
+
+def test_export_rejects_unknown_format_and_bad_dir(tmp_path):
+    chain = fill(tmp_path, 1)
+    with pytest.raises(AuditError):
+        export(chain, 'xlsx', require_valid=False)
+    with pytest.raises(AuditError):
+        render(b'', 'pdf', chain.verify())
+    write_private(tmp_path / 'axiom' / 'exports', b'not a dir')
+    with pytest.raises(AuditError, match='exports path'):
+        export(chain, 'csv', require_valid=False)
+    (tmp_path / 'axiom' / 'exports').unlink()
+    (tmp_path / 'axiom' / 'exports').mkdir(mode=0o755)
+    with pytest.raises(AuditError, match='exports directory must be a private'):
+        export(chain, 'csv', require_valid=False)
+
+
+def test_create_that_keeps_reporting_enoent_fails_closed(tmp_path, monkeypatch):
+    (tmp_path / 'axiom').mkdir(mode=0o700)
+    real = os.open
+
+    def flaky(path, flags, *args, **kwargs):
+        if flags & os.O_CREAT and kwargs.get('dir_fd') is not None:
+            raise FileNotFoundError(path)
+        return real(path, flags, *args, **kwargs)
+    monkeypatch.setattr(ac.os, 'open', flaky)
+    with pytest.raises(AuditError, match='could not be created'):
+        AuditChain(tmp_path).append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
+
+
+def test_state_dir_removed_between_mkdir_and_open_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr(ac.os, 'mkdir', lambda path, mode=0o777, **k: None)
+    with pytest.raises(AuditError, match='unavailable'):
+        AuditChain(tmp_path).append('owner', 'demo.x', {'I': 'PASS'}, 'demo:x')
