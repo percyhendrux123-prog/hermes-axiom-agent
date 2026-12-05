@@ -220,9 +220,13 @@ delegation and kanban records; they do not include `terminal`, `execute_code` or
 `process_manage`. A scope that omits `allowed_tools` inherits these defaults, never
 `*`. Any pattern in `scopes.json` that matches `terminal`, `execute_code` or
 `process_manage` must also set `"allow_execution": true`, else the config is an
-error (fail closed). Tool names are matched exactly: `mcp__x__send` is not
-`send`, and `todo`, `cronjob`, `process` are read as `todo_list`,
-`cronjob_manage`, `process_manage`. Scoped writes must land in a work folder
+error (fail closed). Stored bindings record the opt-in and a format version
+(`v: 2`); a binding written before this version has no opt-in and is refused,
+which leaves that session or card UNBOUND until it is re-bound. Narrowing keeps
+the opt-in only when every layer has it. Tool names are matched exactly as the
+host registry keys them, case included: `Read_File` is not `read_file` and
+`mcp__x__send` is not `send`. Only Hermes's own legacy aliases `todo`, `cronjob`,
+`process` are read as `todo_list`, `cronjob_manage`, `process_manage`. Scoped writes must land in a work folder
 (`HERMES_KANBAN_WORKSPACE` or `<home>/cache/scratch`), else
 `WRITE_OUTSIDE_WORK_ROOT`, and may never touch policy state: the `axiom/` folders,
 `config.yaml`, `plugins/`, `state.db` and `kanban.db` (`CONTROL_PLANE`). Paths are
@@ -291,9 +295,12 @@ All under `<HERMES_HOME>/axiom/`, files 0600, one JSON object per line:
   `actor` (`owner`, `worker:subagent:<id>`, `worker:kanban:<task>`), a hashed
   `session`, `mode`, and `snippet_sha256` or `sources` where relevant.
 - `ledger.jsonl`: `TAINT`, `SCOPE_BIND`, `REDACT`, `WOULD_REDACT`.
-- Records are appended with one unlocked `O_APPEND` write per line (capped at
-  16 KB). Another process holding the file cannot delay or change a decision; if
-  an append fails, the decision stands and a note goes to stderr.
+- Records are written by one background writer thread with a bounded queue (1024
+  records); a gate callback only enqueues. A slow, stuck or failing audit file
+  cannot delay or change a decision. If the queue is full the record is dropped
+  and counted, and append failures go to stderr from the writer, so a gap in the
+  record is possible under a stalled disk. Each line is one `O_APPEND` write,
+  capped at 16 KB.
 - `standing.json`: `actors.<actor>.failures` for Article I blocks.
 - `manifests/<task_id>.json`: the scope stored for each kanban card.
 - `sessions/<hash>.json` and `counts-log.json` / `counts-enforce.json`: bound
@@ -374,7 +381,8 @@ Session ids are stored only as a 12-character hash prefix.
   `tests/hermes_runtime_check.py` (run all parts with `sh tests/run_native_checks.sh`:
   owner, board-admitted worker, and audit-file contention in log and enforce
   modes, each under isolation off and host).
-- **Patches.** A V4A patch is redacted only in its added lines. A secret in a
+- **Patches.** A V4A patch is redacted only in its added lines, with lines split
+  the way Hermes's patch parser splits them (LF only, one trailing CR stripped). A secret in a
   context or removed line cannot be rewritten without breaking the patch, so the
   call is blocked (`UNSAFE_PATCH_REDACTION`).
 
