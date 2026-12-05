@@ -12,7 +12,7 @@ import math
 from pathlib import Path
 import re
 
-from .common import ConfigError, read_capped, sha256
+from .common import ConfigError, patch_targets, read_capped, sha256
 
 SCAN_CAP = 2_000_000          # characters scanned per call; beyond this a call is not judged clean
 PROTECTED_CAP = 200           # owner patterns
@@ -39,13 +39,38 @@ def _luhn(digits: str) -> bool:
     return total % 10 == 0
 
 
-def _pan_ok(raw: str) -> bool:
+def _issuer_ok(digits: str) -> bool:
+    """Known card brand prefix with that brand's length (Visa, Mastercard, Amex, Discover, JCB,
+    Diners). Ticket and order ids rarely satisfy prefix, length and Luhn together."""
+    n, two, four, six = len(digits), int(digits[:2]), int(digits[:4]), int(digits[:6])
+    return ((digits[0] == '4' and n in (13, 16, 19))
+            or ((51 <= two <= 55 or 222100 <= six <= 272099) and n == 16)
+            or (two in (34, 37) and n == 15)
+            or ((four == 6011 or two == 65 or 644 <= int(digits[:3]) <= 649) and n in (16, 19))
+            or (3528 <= four <= 3589 and n in (16, 19))
+            or ((two in (36, 38, 39) or 300 <= int(digits[:3]) <= 305) and n in (14, 16)))
+
+
+GROUPED_PAN_RX = re.compile(r'^\d{4}([ -])\d{4}\1\d{4}\1\d{4}(\1\d{3})?$|^\d{4}([ -])\d{6}\3\d{5}$')
+PAN_CONTEXT_RX = re.compile(r'(?i)(card|\bcc\b|\bpan\b|visa|master|amex|discover|credit|debit|payment)')
+SSN_CONTEXT_RX = re.compile(r'(?i)(ssn|social.?security|\btin\b|taxpayer|tax.?id)')
+FIELD_PAN_RX = re.compile(r'(?i)(card|^cc|_cc|pan$|^pan|credit|debit)')
+FIELD_SSN_RX = re.compile(r'(?i)(ssn|social|taxpayer|tax_?id|^tin$)')
+CONTEXT_WINDOW = 40
+
+
+def _pan_ok(raw: str, before: str = '', field: str = '') -> bool:
     digits = re.sub(r'[ -]', '', raw)
     if not 13 <= len(digits) <= 19 or len(set(digits)) == 1:
         return False
-    first, two = digits[0], int(digits[:2])
-    issuer = first in '3456' or 22 <= two <= 27
-    return issuer and _luhn(digits)
+    if not (_issuer_ok(digits) and _luhn(digits)):
+        return False
+    # A bare digit run is a card only with card context; a 4-4-4-4 style grouping is one already.
+    return bool(GROUPED_PAN_RX.match(raw) or PAN_CONTEXT_RX.search(before) or FIELD_PAN_RX.search(field))
+
+
+def _ssn_ok(raw: str, before: str = '', field: str = '') -> bool:
+    return bool(SSN_CONTEXT_RX.search(before) or FIELD_SSN_RX.search(field))
 
 
 def _aba_ok(digits: str) -> bool:
@@ -60,8 +85,17 @@ def entropy(text: str) -> float:
     return -sum(n / len(text) * math.log2(n / len(text)) for n in counts.values())
 
 
-def _entropy_ok(value: str) -> bool:
-    return entropy(value) >= 3.5 and not value.isdigit() and not re.fullmatch(r'[a-z_]+|[A-Z_]+', value)
+GIT_OBJECT_RX = re.compile(r'[0-9a-f]{40}')
+
+
+def _entropy_ok(value: str, before: str = '', field: str = '') -> bool:
+    # A 40-hex lowercase value is a git object id (commit, tree, blob), not a credential shape.
+    return (entropy(value) >= 3.5 and not value.isdigit() and not re.fullmatch(r'[a-z_]+|[A-Z_]+', value)
+            and not GIT_OBJECT_RX.fullmatch(value))
+
+
+def _aba_check(value: str, before: str = '', field: str = '') -> bool:
+    return _aba_ok(value)
 
 
 # (rule id, pattern, group to redact, validator on the redacted text)
@@ -79,11 +113,11 @@ _RULES = (
     ('GENERIC_SECRET', re.compile(
         r'(?i)(?:api[_-]?key|secret|token|passw(?:or)?d|credential|private[_-]?key|auth)'
         r'[^\n]{0,20}?[\'":=\s]\s*[\'"]?([A-Za-z0-9_\-+/=.]{25,})'), 1, _entropy_ok),
-    ('SSN', re.compile(r'(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])'), 0, None),
+    ('SSN', re.compile(r'(?<![\w-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\w-])'), 0, _ssn_ok),
     ('SSN', re.compile(r'(?i)\b(?:ssn|social security(?: number)?)\W{0,5}(\d{9})\b'), 1, None),
-    ('PAN', re.compile(r'(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])'), 0, _pan_ok),
+    ('PAN', re.compile(r'(?<![\w-])\d(?:[ -]?\d){12,18}(?![\w-])'), 0, _pan_ok),
     ('ROUTING_NUMBER', re.compile(r'(?i)\b(?:routing|aba|rtn)(?:\s*(?:number|no\.?|#))?\W{0,5}(\d{9})\b'),
-     1, _aba_ok),
+     1, _aba_check),
     ('ACCOUNT_NUMBER', re.compile(r'(?i)\b(?:account|acct)\s*(?:number|no\.?|#)\W{0,5}(\d{6,17})\b'), 1, None),
 )
 
@@ -108,13 +142,15 @@ def load_protected(path: Path) -> tuple[tuple[str, re.Pattern], ...]:
     return tuple(patterns)
 
 
-def scan(text: str, protected=()) -> list[Finding]:
-    """Non-overlapping findings, earliest and longest first."""
+def scan(text: str, protected=(), field: str = '') -> list[Finding]:
+    """Non-overlapping findings, earliest and longest first. ``field`` is the argument name the
+    text came from; with the text just before a match it decides context-only rules (SSN, PAN)."""
     found = []
     for rule, pattern, group, check in _RULES:
         for match in pattern.finditer(text):
             value = match.group(group)
-            if value and (check is None or check(value)):
+            before = text[max(0, match.start(group) - CONTEXT_WINDOW):match.start(group)]
+            if value and (check is None or check(value, before, field)):
                 found.append(Finding(rule, match.start(group), match.end(group), sha256(value)))
     for rule, pattern in protected:
         for match in pattern.finditer(text):
@@ -143,50 +179,77 @@ class ScanLimit(Exception):
     """Arguments too large or too deep to judge clean."""
 
 
-def _walk(value, depth, budget):
+def _leaf_text(value):
+    """Text to scan for a leaf: strings as is, integers as digits (a card number can arrive typed)."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return None
+
+
+def _walk(value, depth, budget, field=''):
+    """(field name, text) for every key and leaf. Keys are scanned too: a secret can be a key."""
     if depth > WALK_DEPTH:
         raise ScanLimit('nesting')
-    if isinstance(value, str):
-        budget[0] -= len(value)
+    text = _leaf_text(value)
+    if text is not None:
+        budget[0] -= len(text)
         if budget[0] < 0:
             raise ScanLimit('size')
-        yield value
+        yield field, text
     elif isinstance(value, dict):
-        for item in value.values():
-            yield from _walk(item, depth + 1, budget)
+        for key, item in value.items():
+            name = str(key)
+            budget[0] -= len(name)
+            if budget[0] < 0:
+                raise ScanLimit('size')
+            yield field, name
+            yield from _walk(item, depth + 1, budget, name)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            yield from _walk(item, depth + 1, budget)
+            yield from _walk(item, depth + 1, budget, field)
 
 
 def scan_args(args, protected=()) -> list[Finding]:
-    """All findings in every string value of a tool's arguments. ScanLimit when too big."""
+    """All findings in every key and string or integer value of a tool's arguments.
+    ScanLimit when too big or too deep."""
     budget = [SCAN_CAP]
     findings = []
-    for text in _walk(args, 0, budget):
-        findings.extend(scan(text, protected))
+    for field, text in _walk(args, 0, budget):
+        findings.extend(scan(text, protected, field))
     return findings
 
 
-def redact_args(args, protected=(), depth=0):
-    """(redacted copy, findings). Non-string leaves are kept. ScanLimit when too deep."""
+def redact_args(args, protected=(), depth=0, field='', budget=None):
+    """(redacted copy, findings). Strings are redacted in place; an integer or a dict key that
+    carries a finding is replaced by the redaction marker. ScanLimit when too big or too deep."""
+    budget = [SCAN_CAP] if budget is None else budget
     if depth > WALK_DEPTH:
         raise ScanLimit('nesting')
-    if isinstance(args, str):
-        if len(args) > SCAN_CAP:
+    text = _leaf_text(args)
+    if text is not None:
+        budget[0] -= len(text)
+        if budget[0] < 0:
             raise ScanLimit('size')
-        findings = scan(args, protected)
-        return (redact_text(args, findings) if findings else args), findings
+        findings = scan(text, protected, field)
+        if not findings:
+            return args, []
+        return redact_text(text, findings), findings
     if isinstance(args, dict):
         out, findings = {}, []
         for key, value in args.items():
-            out[key], found = redact_args(value, protected, depth + 1)
+            name = str(key)
+            new_key, key_found = redact_args(name, protected, depth + 1, '', budget) if isinstance(key, str) \
+                else (key, [])
+            out[new_key], found = redact_args(value, protected, depth + 1, name, budget)
+            findings.extend(key_found)
             findings.extend(found)
         return out, findings
     if isinstance(args, (list, tuple)):
         out, findings = [], []
         for value in args:
-            item, found = redact_args(value, protected, depth + 1)
+            item, found = redact_args(value, protected, depth + 1, field, budget)
             out.append(item)
             findings.extend(found)
         return (type(args)(out) if isinstance(args, tuple) else out), findings
@@ -205,7 +268,11 @@ def is_internal_record(tool: str, args: dict) -> bool:
     base = tool.rsplit('__', 1)[-1]
     if base in INTERNAL_RECORD_TOOLS:
         return True
-    if base in ('write_file', 'patch'):
-        path = args.get('path')
-        return isinstance(path, str) and bool(HANDOFF_PATH_RX.search(path))
-    return False
+    if base not in ('write_file', 'patch'):
+        return False
+    paths = [args.get('path')] if isinstance(args.get('path'), str) else []
+    if base == 'patch':
+        paths += patch_targets(args.get('patch') if isinstance(args.get('patch'), str) else '')
+        if not paths:
+            return True   # a patch whose destination cannot be read is redacted, never skipped
+    return any(HANDOFF_PATH_RX.search(path) for path in paths)

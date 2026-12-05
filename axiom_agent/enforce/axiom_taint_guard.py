@@ -8,7 +8,11 @@ HELD_FOR_OWNER_APPROVAL through Hermes's own approval gate (``pre_tool_call`` ->
 
 Taint is marked in ``pre_tool_call``, before the read runs, so a failed read still taints and an
 observer failure can never skip the mark. Nothing a turn reads later lowers its taint; only a new
-turn id starts clean. Without a turn id the taint sticks to the whole session until it ends.
+turn id starts clean. Without a turn id the taint sticks to the whole session until Hermes
+finalizes, resets or deletes that session.
+
+Active taint is never evicted to make room. When the book is full it saturates: every
+consequential call in every session is held until the process restarts (fail closed).
 """
 from collections import OrderedDict
 import threading
@@ -28,6 +32,7 @@ class TaintBook:
         self._lock = threading.Lock()
         self._turns: OrderedDict = OrderedDict()
         self.cap = cap
+        self.saturated = False
 
     @staticmethod
     def key(session_id, turn_id) -> tuple[str, str]:
@@ -36,19 +41,21 @@ class TaintBook:
     def mark(self, session_id, turn_id, source: str, tool: str) -> None:
         key = self.key(session_id, turn_id)
         with self._lock:
-            entry = self._turns.pop(key, None) or {'sources': [], 'tools': []}
+            entry = self._turns.get(key)
+            if entry is None:
+                if len(self._turns) >= self.cap:
+                    self.saturated = True   # never drop live taint; hold everything instead
+                    return
+                entry = self._turns[key] = {'sources': [], 'tools': []}
             if source not in entry['sources']:
                 entry['sources'].append(source)
             if tool not in entry['tools'] and len(entry['tools']) < 16:
                 entry['tools'].append(tool)
-            self._turns[key] = entry
-            while len(self._turns) > self.cap:
-                self._turns.popitem(last=False)
 
     def sources(self, session_id, turn_id) -> list[str] | None:
         """Taint sources for this turn (or the session's sticky taint); None when clean."""
         with self._lock:
-            found = []
+            found = ['saturated'] if self.saturated else []
             for key in (self.key(session_id, turn_id), self.key(session_id, None)):
                 entry = self._turns.get(key)
                 if entry:
@@ -56,6 +63,8 @@ class TaintBook:
             return found or None
 
     def clear(self, session_id, turn_id=None) -> None:
+        """Retire a finished turn, or (no turn id) every turn of a closed session. Saturation is
+        latched until the process restarts: a turn that could not be recorded is never forgotten."""
         with self._lock:
             if turn_id:
                 self._turns.pop(self.key(session_id, turn_id), None)

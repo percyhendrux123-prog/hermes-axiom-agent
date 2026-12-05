@@ -8,9 +8,16 @@ Host mapping (Hermes v0.23.6 has no pre_subagent_spawn hook):
 - ``subagent_start`` binds the child session to a manifest narrowed from its parent's.
 - ``pre_tool_call`` checks every call made in a bound session, plus ``delegate_task`` /
   ``kanban_create`` requests from any scoped session.
-- ``post_tool_call`` on ``kanban_create`` writes the child card's manifest to
-  ``<HERMES_HOME>/axiom/manifests/<task_id>.json``; the worker process (``HERMES_KANBAN_TASK``)
-  loads it, or the configured kanban default when there is none.
+- ``post_tool_call`` on ``kanban_create`` writes the child card's manifest, once and never
+  replaced, to ``<root>/axiom/manifests/<task_id>.json`` where ``<root>`` is the folder holding the
+  shared ``kanban.db``, so every profile home reads the same binding. A card created by a scoped
+  worker with no binding is UNBOUND (allowed nothing); an owner-created card gets the configured
+  kanban default.
+
+Limits (stated as ADVISED in the README): the scope is checked on tool names and arguments inside
+the same user account. It is not process or filesystem isolation; a program a scoped session is
+allowed to run could still reach state files by other means. Hermes's ``subagent_start`` is an
+observer hook, so a failed bind cannot stop the child from starting; its calls are then refused.
 """
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
@@ -18,7 +25,7 @@ import json
 from pathlib import Path
 import re
 
-from .common import ConfigError, is_outbound, read_capped, tool_base, tool_level
+from .common import ConfigError, is_external, read_capped, tool_base, tool_level, touches_control_plane
 
 LEVELS = {'L0': 0, 'L1': 1, 'L2': 2, 'L3': 3}
 UNLIMITED = 10 ** 9
@@ -30,6 +37,10 @@ DEFAULTS = {
                       'max_tool_calls': 25},
 }
 _KEYS = {'allowed_tools', 'max_standing_level', 'can_send_external', 'max_tool_calls'}
+_STORED_KEYS = {'layers', 'max_standing_level', 'can_send_external', 'max_tool_calls', 'label'}
+# Labels are built from fixed words and validated profile names only, never free text.
+LABEL_RX = re.compile(r'^[a-z_]+(:[a-z0-9_.-]{1,64})?$')
+PROFILE_RX = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,63}$')
 
 
 @dataclass(frozen=True)
@@ -89,16 +100,19 @@ class ScopeManifest:
 
     @classmethod
     def from_json(cls, data) -> 'ScopeManifest':
-        try:
-            layers = tuple(tuple(str(p).lower() for p in layer) for layer in data['layers'])
-            level = LEVELS[data['max_standing_level']]
-            external, calls, label = data['can_send_external'], data['max_tool_calls'], data['label']
-        except (KeyError, TypeError) as exc:
-            raise ConfigError('stored manifest is malformed') from exc
-        if (not layers or not all(layers) or not isinstance(external, bool) or not isinstance(calls, int)
-                or isinstance(calls, bool) or calls < 0 or not isinstance(label, str) or label == 'owner'):
+        """A stored binding, validated exactly: no coercion, no extra keys, no owner label."""
+        if not isinstance(data, dict) or set(data) != _STORED_KEYS:
             raise ConfigError('stored manifest is malformed')
-        return cls(layers, level, external, calls, label)
+        layers, level = data['layers'], data['max_standing_level']
+        external, calls, label = data['can_send_external'], data['max_tool_calls'], data['label']
+        if (not isinstance(layers, list) or not layers
+                or not all(isinstance(layer, list) and layer for layer in layers)
+                or not all(isinstance(p, str) and p and p == p.strip().lower() for layer in layers for p in layer)
+                or level not in LEVELS or not isinstance(external, bool) or not isinstance(calls, int)
+                or isinstance(calls, bool) or calls < 0 or not isinstance(label, str)
+                or not LABEL_RX.match(label) or label == 'owner'):
+            raise ConfigError('stored manifest is malformed')
+        return cls(tuple(tuple(layer) for layer in layers), LEVELS[level], external, calls, label)
 
 
 def load_scopes(path: Path) -> dict[str, ScopeManifest]:
@@ -114,8 +128,10 @@ def load_scopes(path: Path) -> dict[str, ScopeManifest]:
     profiles = data.get('profiles', {})
     if not isinstance(profiles, dict):
         raise ConfigError('scopes.json profiles must be an object')
-    for name, spec in profiles.items():
-        scopes[f'profile:{name}'] = ScopeManifest.from_spec(spec, f'profile:{name}')
+    for index, (name, spec) in enumerate(profiles.items()):
+        if not isinstance(name, str) or not PROFILE_RX.match(name):
+            raise ConfigError(f'scopes.json profile #{index + 1} has an invalid name')
+        scopes[f'profile:{name}'] = ScopeManifest.from_spec(spec, f'profile #{index + 1}')
     return scopes
 
 
@@ -142,8 +158,11 @@ def check_call(manifest: ScopeManifest, tool: str, args: dict, calls_made: int) 
                        f'scope {manifest.label} allows {manifest.max_tool_calls} tool calls')
     if not manifest.allows_tool(tool):
         return Verdict(False, 'TOOL_NOT_IN_SCOPE', f'{tool} is outside scope {manifest.label}')
-    if is_outbound(tool) and not manifest.can_send_external:
-        return Verdict(False, 'EXTERNAL_SEND_NOT_ALLOWED', f'scope {manifest.label} cannot send externally')
+    if touches_control_plane(tool, args):
+        return Verdict(False, 'CONTROL_PLANE', 'scoped sessions may not change governance state, config or plugins')
+    if is_external(tool, args) and not manifest.can_send_external:
+        return Verdict(False, 'EXTERNAL_SEND_NOT_ALLOWED',
+                       f'{tool} can reach outside this machine; scope {manifest.label} cannot')
     level = tool_level(tool, args)
     if level > manifest.max_standing_level:
         return Verdict(False, 'STANDING_LEVEL_EXCEEDED',
@@ -174,14 +193,16 @@ def manifest_path(state: Path, task_id: str) -> Path | None:
     return state / 'manifests' / f'{task_id}.json' if TASK_ID_RX.match(task_id or '') else None
 
 
-def load_worker_manifest(state: Path, task_id: str, scopes: dict) -> ScopeManifest:
-    """A kanban worker's scope: the card's stored manifest, else the kanban default."""
+def load_worker_manifest(state: Path, task_id: str, scopes: dict, delegated: bool) -> ScopeManifest:
+    """A kanban worker's scope. A card created by a scoped worker must carry its stored binding;
+    without one the worker is unbound and allowed nothing. A card the owner created (no creating
+    task on the board) gets the owner-configured kanban default."""
     path = manifest_path(state, task_id)
     if path is None:
-        raise ConfigError('HERMES_KANBAN_TASK is not a task id')
+        raise ConfigError('kanban task id has an unexpected shape')
     text = read_capped(path)
     if text is None:
-        return scopes['kanban_worker']
+        return UNBOUND if delegated else scopes['kanban_worker']
     try:
         return ScopeManifest.from_json(json.loads(text))
     except ValueError as exc:
@@ -189,9 +210,14 @@ def load_worker_manifest(state: Path, task_id: str, scopes: dict) -> ScopeManife
 
 
 def child_manifest_for_card(parent: ScopeManifest, scopes: dict, assignee) -> ScopeManifest:
-    base = scopes.get(f'profile:{assignee}', scopes['kanban_worker']) if isinstance(assignee, str) \
-        else scopes['kanban_worker']
+    named = isinstance(assignee, str) and PROFILE_RX.match(assignee) and f'profile:{assignee}' in scopes
+    base = scopes[f'profile:{assignee}'] if named else scopes['kanban_worker']
+    label = f'kanban:{assignee}' if named else 'kanban:default'
     if parent.is_owner:
         return ScopeManifest(base.layers, base.max_standing_level, base.can_send_external,
-                             base.max_tool_calls, f'kanban:{assignee or "unassigned"}')
-    return parent.narrow(base, f'kanban:{assignee or "unassigned"}')
+                             base.max_tool_calls, label)
+    return parent.narrow(base, label)
+
+
+UNBOUND = ScopeManifest(layers=((),), max_standing_level=0, can_send_external=False, max_tool_calls=0,
+                        label='unbound')

@@ -17,6 +17,8 @@ def register(ctx):
     ctx.register_hook('subagent_start', enforcer.subagent_start)
     ctx.register_hook('on_kanban_worker_spawned', enforcer.worker_spawned)
     ctx.register_hook('on_session_end', enforcer.session_end)
+    for hook in ('on_session_finalize', 'on_session_reset', 'on_session_delete'):
+        ctx.register_hook(hook, enforcer.session_closed)
     ctx.register_command('doctrine', service.command,
                          description='Show doctrine articles, enforcement mode and enabled enforcers.',
                          args_hint='[status | show [n] | plugins]')

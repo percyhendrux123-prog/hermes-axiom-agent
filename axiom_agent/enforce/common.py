@@ -3,6 +3,7 @@
 Nothing here stores raw tool arguments. Events carry rule ids, tool names, hashed session ids and
 SHA-256 digests of matched snippets only.
 """
+import contextlib
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -11,6 +12,9 @@ import os
 from pathlib import Path
 import re
 import stat
+import threading
+import time
+import uuid
 
 MODES = ('off', 'log', 'enforce')
 DEFAULT_MODE = 'log'
@@ -22,6 +26,7 @@ SCOPES = 'scopes.json'
 PROTECTED = 'protected_patterns.txt'
 MANIFESTS = 'manifests'
 CONFIG_CAP = 65536
+LOCK_WAIT = 2.0
 
 
 class ConfigError(Exception):
@@ -102,14 +107,65 @@ def read_capped(path: Path, cap: int = CONFIG_CAP) -> str | None:
 
 
 def write_json_atomic(path: Path, data: dict) -> None:
-    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    """Replace ``path`` atomically. The temp name is unique per call (pid, thread, random), so two
+    writers never share a temp file; callers serialise per destination with ``locked``."""
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp')
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            json.dump(data, handle, sort_keys=True, indent=1)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def write_json_new(path: Path, data: dict) -> bool:
+    """Create ``path`` only if it does not exist (a binding is never replaced). False when it exists."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        return False
     with os.fdopen(fd, 'w', encoding='utf-8') as handle:
         json.dump(data, handle, sort_keys=True, indent=1)
-    os.replace(tmp, path)
+    return True
 
 
-# ----------------------------------------------------------------------------- tool classes
+@contextlib.contextmanager
+def locked(state: Path, name: str, wait: float = LOCK_WAIT):
+    """Exclusive advisory lock on ``state/.<name>.lock``; ConfigError after ``wait`` seconds."""
+    fd = os.open(state / f'.{name}.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ConfigError(f'{name} lock busy') from None
+                time.sleep(0.005)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+# ----------------------------------------------------------------------------- tool effects
+#
+# One effect contract, used by Articles I, II and IX alike (A877r finding 3):
+#   READ      known read-only tool, or a read-only shell command from a narrow allow-list
+#   WRITE     changes local state (files, board, memory, schedules, delegation)
+#   EXTERNAL  can reach a party or service outside this machine, or its effect is unknown
+#   MONEY     names a payment operation
+# Anything not recognised is EXTERNAL (fail closed), never READ.
+
+READ, WRITE, EXTERNAL, MONEY = 'read', 'write', 'external', 'money'
+LEVEL = {READ: 0, WRITE: 1, EXTERNAL: 2, MONEY: 3}
+
 
 def norm_tool(name) -> str:
     """Lower-case tool name without MCP/connector prefixes: ``mcp__browser_exec`` -> ``browser_exec``,
@@ -126,10 +182,13 @@ def _parts(name: str) -> set[str]:
 
 
 OUTBOUND_VERBS = {'send', 'post', 'publish', 'reply', 'tweet', 'webhook', 'notify', 'upload', 'invite',
-                  'share', 'dm', 'sms', 'broadcast', 'email', 'forward', 'respond'}
-OUTBOUND_READ_GUARDS = {'list', 'get', 'read', 'search', 'show', 'fetch', 'inspect', 'query', 'ingest', 'receive',
-                        'inbound'}
-MONEY_RX = re.compile(r'(pay|charge|refund|purchase|checkout|invoice|payout|transfer|billing|stripe|subscri)')
+                  'share', 'dm', 'sms', 'broadcast', 'email', 'forward', 'respond', 'submit'}
+MONEY_WORDS = {'pay', 'payment', 'payments', 'charge', 'refund', 'purchase', 'checkout', 'invoice',
+               'payout', 'transfer', 'billing', 'stripe', 'subscribe', 'subscription'}
+MUTATING_WORDS = {'create', 'update', 'delete', 'remove', 'set', 'add', 'write', 'edit', 'assign', 'release',
+                  'mark', 'reply', 'send', 'transition', 'record', 'consume', 'save', 'duplicate', 'install',
+                  'uninstall', 'push', 'start', 'stop', 'load', 'unload', 'close', 'open', 'annotate',
+                  'comment', 'run', 'execute', 'enrich'} | OUTBOUND_VERBS | MONEY_WORDS
 UNTRUSTED_RX = re.compile(
     r'(web_search|web_extract|web_fetch|webfetch|x_search|browser|crawl|scrape|fetch_url|gmail|inbox|imap|'
     r'email|mail_|list_messages|read_message|list_inbox|get_checkin|list_checkins|checkin_detail|imessage|'
@@ -138,28 +197,34 @@ TERMINAL_UNTRUSTED_RX = re.compile(r'\b(curl|wget|gh\s+api|yt-dlp|himalaya|imsg|
 CODE_UNTRUSTED_RX = re.compile(r'(web_extract|web_search|urllib|requests\.|http\.client|httpx|aiohttp|'
                                r'urlopen|socket\.|curl|wget)')
 EGRESS_RX = re.compile(r'\b(curl|wget|nc|ncat|ssh|scp|sftp|rsync|ftp|telnet|imsg|osascript|sendmail|mail|'
-                       r'gh|git\s+push|http[s]?://|urllib|requests|http\.client|httpx|aiohttp|smtplib|socket)\b')
-BROWSERISH_RX = re.compile(r'(browser|computer_use|phone_exec|web_search|web_extract|web_fetch|x_search|'
-                           r'kanban_attach_url)')
+                       r'gh|git\s+push|http[s]?://|urllib|requests|http\.client|httpx|aiohttp|smtplib|socket|'
+                       r'web_extract|web_search|tool_call)\b')
+# Read tools whose arguments (a query or URL) still leave the machine: scanned by Article IX.
+WEB_READ_TOOLS = {'web_search', 'web_extract', 'web_fetch', 'x_search'}
+# Browser, device and URL-fetch tools act on the outside world (click, type, submit): EXTERNAL.
+BROWSERISH_RX = re.compile(r'(browser|computer_use|phone_exec|kanban_attach_url)')
 
 READ_ONLY_TOOLS = {
     'read_file', 'search_files', 'skill_view', 'skills_list', 'tool_search', 'tool_describe',
-    'vision_analyze', 'kanban_show', 'kanban_list', 'kanban_attachments', 'kanban_heartbeat', 'todo',
-    'todo_list', 'clarify', 'session_search', 'chat_history_lookup', 'web_search', 'web_extract',
-    'x_search', 'axioma_card', 'tool_call',
-}
+    'vision_analyze', 'kanban_show', 'kanban_list', 'kanban_attachments', 'kanban_heartbeat',
+    'todo_list', 'clarify', 'session_search', 'chat_history_lookup', 'axioma_card',
+} | WEB_READ_TOOLS
 READ_PREFIXES = ('get_', 'list_', 'search_', 'read_', 'inspect_', 'query_', 'show_', 'describe_')
-FS_MUTATING_TOOLS = {'write_file', 'patch', 'execute_code', 'skill_manage', 'kanban_attach',
-                     'process_manage', 'cronjob', 'cronjob_manage', 'kanban_schedule'}
+FS_MUTATING_TOOLS = {'write_file', 'patch', 'execute_code', 'skill_manage', 'kanban_attach', 'terminal',
+                     'process_manage', 'cronjob', 'cronjob_manage', 'kanban_schedule', 'todo'}
 INTERNAL_WRITE_TOOLS = {'kanban_create', 'kanban_complete', 'kanban_block', 'kanban_comment',
                         'kanban_request_review', 'kanban_request_changes', 'kanban_link',
                         'memory', 'context_notes'}
 DELEGATION_TOOLS = {'delegate_task', 'kanban_create'}
 READ_ONLY_COMMANDS = {'ls', 'cat', 'head', 'tail', 'grep', 'rg', 'wc', 'pwd', 'which', 'file', 'stat',
-                      'du', 'df', 'date', 'whoami', 'uname', 'ps', 'jq', 'sort', 'uniq', 'cut', 'diff',
-                      'tree', 'realpath', 'basename', 'dirname', 'test', 'true'}
-READ_ONLY_GIT = {'status', 'log', 'diff', 'show', 'branch', 'rev-parse', 'remote', 'blame', 'ls-files'}
+                      'du', 'df', 'date', 'whoami', 'uname', 'ps', 'jq', 'uniq', 'cut', 'tree', 'realpath',
+                      'basename', 'dirname', 'test', 'true', 'diff', 'sort'}
+READ_ONLY_GIT = {'status', 'log', 'diff', 'show', 'rev-parse', 'blame', 'ls-files'}
+GIT_LIST_ONLY = {'branch': {'-a', '-r', '-v', '-vv', '--list', '--all', '--show-current', '--remotes'},
+                 'remote': {'-v', '--verbose'}}
+WRITING_FLAGS_RX = re.compile(r'^(-o|--output|-fprint|-fls|-fprintf|-delete|-exec|-execdir|-ok|--ext-diff)')
 SHELL_META_RX = re.compile(r'[;&|<>`$()\n\\]')
+WRAPPER = 'tool_call'
 
 
 def tool_base(tool: str) -> str:
@@ -172,12 +237,11 @@ def is_browserish(tool: str) -> bool:
 
 
 def is_outbound(tool: str) -> bool:
-    """A tool that delivers content to a party outside this machine (message, post, publish)."""
+    """A tool named for delivering content to an outside party (message, post, publish)."""
     base = tool_base(tool)
-    parts = _parts(base)
-    if base in READ_ONLY_TOOLS or base.startswith(READ_PREFIXES) or parts & OUTBOUND_READ_GUARDS:
+    if base in READ_ONLY_TOOLS:
         return False
-    return bool(parts & OUTBOUND_VERBS) or base == 'text_to_speech_send'
+    return bool(_parts(base) & OUTBOUND_VERBS) or base == 'text_to_speech_send'
 
 
 def command_text(tool: str, args: dict) -> str:
@@ -192,37 +256,89 @@ def command_text(tool: str, args: dict) -> str:
 
 
 def is_read_only_command(command: str) -> bool:
-    """Conservative: one simple command, no shell metacharacters, known read-only program."""
+    """Conservative: one simple command, no shell metacharacters, a known read-only program and no
+    flag that writes a file or runs another program."""
     text = command.strip()
     if not text or SHELL_META_RX.search(text):
         return False
     words = text.split()
     program = words[0].rsplit('/', 1)[-1]
+    if any(WRITING_FLAGS_RX.match(word) for word in words[1:]):
+        return False
     if program == 'git':
-        return len(words) > 1 and words[1] in READ_ONLY_GIT
+        if len(words) < 2:
+            return False
+        sub, rest = words[1], set(words[2:])
+        if sub in GIT_LIST_ONLY:
+            return rest <= GIT_LIST_ONLY[sub]
+        return sub in READ_ONLY_GIT
     if program == 'find':
-        return not any(flag in words for flag in ('-delete', '-exec', '-execdir', '-ok', '-fprint'))
+        return True
     return program in READ_ONLY_COMMANDS
 
 
-def is_network_egress(tool: str, args: dict) -> bool:
-    """Tool calls whose arguments can leave the machine: outbound tools, browser/web tools
-    (URLs and typed text), and terminal/code calls that mention a network client."""
+def _is_read_name(base: str) -> bool:
+    """A connector action named as a read with no mutating word in it (``get_and_send`` is not)."""
+    return base.startswith(READ_PREFIXES) and not (_parts(base) & MUTATING_WORDS)
+
+
+def effect(tool: str, args: dict) -> str:
+    """READ / WRITE / EXTERNAL / MONEY for one call (see the contract above)."""
+    base = tool_base(tool)
+    parts = _parts(base)
+    if parts & MONEY_WORDS:
+        return MONEY
+    if base == WRAPPER:
+        return READ   # the wrapper itself does nothing; every inner call is judged as itself
+    if base in READ_ONLY_TOOLS or _is_read_name(base):
+        return READ
     if is_outbound(tool) or is_browserish(tool):
-        return True
-    text = command_text(tool, args)
-    return bool(text and EGRESS_RX.search(text))
+        return EXTERNAL
+    if base in ('terminal', 'execute_code'):
+        text = command_text(tool, args)
+        if EGRESS_RX.search(text):
+            return EXTERNAL
+        if base == 'terminal' and is_read_only_command(text):
+            return READ
+        return WRITE
+    if base in FS_MUTATING_TOOLS or base in INTERNAL_WRITE_TOOLS or base in DELEGATION_TOOLS:
+        return WRITE
+    return EXTERNAL   # unknown tool: effect unknown, treat as able to leave the machine
+
+
+def tool_level(tool: str, args: dict) -> int:
+    """Standing level a call needs: 0 read, 1 local write, 2 external or unknown, 3 money."""
+    return LEVEL[effect(tool, args)]
+
+
+def is_read_only(tool: str, args: dict) -> bool:
+    return effect(tool, args) == READ
+
+
+def is_consequential(tool: str, args: dict) -> bool:
+    """Anything that is not a known read. Unknown tools count as consequential (fail closed)."""
+    return effect(tool, args) != READ
+
+
+def is_external(tool: str, args: dict) -> bool:
+    return effect(tool, args) in (EXTERNAL, MONEY)
+
+
+def is_network_egress(tool: str, args: dict) -> bool:
+    """Calls whose arguments can leave the machine: external/unknown effects plus web reads
+    (their query or URL is sent out)."""
+    return is_external(tool, args) or tool_base(tool) in WEB_READ_TOOLS
 
 
 def untrusted_source(tool: str, args: dict) -> str | None:
     """The source kind when this call reads content from outside the owner's chain, else None."""
     base = tool_base(tool)
-    if is_outbound(tool):
-        return None
     if base == 'terminal':
         return 'terminal_fetch' if TERMINAL_UNTRUSTED_RX.search(command_text(tool, args)) else None
     if base == 'execute_code':
         return 'code_fetch' if CODE_UNTRUSTED_RX.search(command_text(tool, args)) else None
+    if is_outbound(tool) and not is_browserish(tool):
+        return None
     match = UNTRUSTED_RX.search(tool)
     if not match:
         return None
@@ -239,42 +355,55 @@ def untrusted_source(tool: str, args: dict) -> str | None:
     return 'email_or_message'
 
 
-def tool_level(tool: str, args: dict) -> int:
-    """Standing level a call needs: 0 read, 1 internal write/mutation, 2 external send, 3 money."""
-    base = tool_base(tool)
-    if MONEY_RX.search(base):
-        return 3
-    if is_outbound(tool):
-        return 2
-    return 0 if is_read_only(tool, args) else 1
-
-
-def is_read_only(tool: str, args: dict) -> bool:
-    base = tool_base(tool)
-    if base == 'terminal':
-        return is_read_only_command(command_text(tool, args))
-    if base in FS_MUTATING_TOOLS or base in INTERNAL_WRITE_TOOLS or base in DELEGATION_TOOLS:
-        return False
-    return base in READ_ONLY_TOOLS or base.startswith(READ_PREFIXES) or is_browserish(tool)
-
-
-def is_consequential(tool: str, args: dict) -> bool:
-    """Outbound, filesystem-mutating, internal-write or delegating. Unknown tools count as
-    consequential (fail closed). Browser/web tools are treated as reads (see README limits)."""
-    if is_outbound(tool):
-        return True
-    return not is_read_only(tool, args)
+MALFORMED_WRAPPER = '<malformed tool_call>'
 
 
 def inner_calls(tool: str, args: dict) -> list[tuple[str, dict]]:
-    """Tool Search bridge: ``tool_call`` wraps real calls; each is judged as itself too."""
-    if tool_base(tool) != 'tool_call':
+    """Tool Search bridge: ``tool_call`` wraps real calls; each is judged as itself. A malformed
+    wrapper yields one unknown inner call, so it is judged as EXTERNAL, never skipped."""
+    if tool_base(tool) != WRAPPER:
         return []
     calls = args.get('calls')
+    if not isinstance(calls, list) or not calls:
+        return [(MALFORMED_WRAPPER, {})]
     out = []
-    if isinstance(calls, list):
-        for item in calls:
-            if isinstance(item, dict) and isinstance(item.get('name'), str):
-                inner = item.get('arguments')
-                out.append((norm_tool(item['name']), inner if isinstance(inner, dict) else {}))
+    for item in calls:
+        if isinstance(item, dict) and isinstance(item.get('name'), str) and isinstance(item.get('arguments', {}), dict):
+            out.append((norm_tool(item['name']), item.get('arguments') or {}))
+        else:
+            out.append((MALFORMED_WRAPPER, {}))
     return out
+
+
+# ----------------------------------------------------------------------------- control plane
+CONTROL_PLANE_RX = re.compile(r'(/axiom/|/axiom$|hermes-axiom-agent|scopes\.json|protected_patterns|'
+                              r'standing\.json|refusals\.jsonl|\.hermes/config\.ya?ml|/config\.ya?ml|'
+                              r'\.hermes/plugins|kanban\.db|state\.db)')
+PATH_KEYS = ('path', 'file_path', 'target', 'destination', 'dest', 'src', 'source', 'workdir', 'cwd')
+
+
+def touches_control_plane(tool: str, args: dict) -> bool:
+    """A non-read call that names the governance state, its config or this plugin (paths, commands
+    or patch targets). Scoped sessions are refused these at the tool boundary (finding 2). This is
+    a string check on the arguments, not process isolation: a program the call runs can still reach
+    the files by other means, which is why Article I confinement is reported ADVISED."""
+    if effect(tool, args) == READ:
+        return False
+    texts = [command_text(tool, args)]
+    for key in PATH_KEYS:
+        value = args.get(key)
+        if isinstance(value, str):
+            texts.append(value)
+    for key in ('patch', 'new_string', 'content'):
+        value = args.get(key)
+        if isinstance(value, str) and tool_base(tool) == 'patch':
+            texts.extend(patch_targets(value))
+    return any(CONTROL_PLANE_RX.search(os.path.expanduser(t)) for t in texts if t)
+
+
+PATCH_TARGET_RX = re.compile(r'^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$', re.M)
+
+
+def patch_targets(text: str) -> list[str]:
+    """Every file a multi-file (V4A) patch touches."""
+    return [(a or b).strip() for a, b in PATCH_TARGET_RX.findall(text or '')]
