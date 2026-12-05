@@ -92,6 +92,7 @@ EXPLICIT_CREDENTIAL_RX = re.compile(r'(?i)(api[_-]?key|secret|token|passw(?:or)?
 # Words that place a 40-hex value in git context: a commit message prefix or a git object field.
 GIT_CONTEXT_RX = re.compile(r'(?i)\b(commit|sha1?|rev(?:ision)?|tree|blob|merge|revert|changelog|cherry-pick|'
                             r'fix|feat|chore|refactor|docs|test|parent|head)\b')
+FIELD_TOKEN_RX = re.compile(r'\s*[\'"]?([A-Za-z0-9_\-+/=.]{20,})[\'"]?\s*')
 GIT_FIELD_RX = re.compile(r'(?i)^(sha1?|commit(_?(id|sha|hash))?|rev(ision)?|head(_?sha)?|parent(_?sha)?|'
                           r'oid|tree|blob|object(_?id)?|git_?(sha|commit|rev))$')
 
@@ -168,6 +169,12 @@ def scan(text: str, protected=(), field: str = '') -> list[Finding]:
             before = text[max(0, match.start(group) - CONTEXT_WINDOW):match.start(group)]
             if value and (check is None or check(value, before, field)):
                 found.append(Finding(rule, match.start(group), match.end(group), sha256(value)))
+    # A whole token-shaped value under a credential-named field ({"api_key": "..."}) is a secret
+    # even with no keyword in the text itself.
+    if field and EXPLICIT_CREDENTIAL_RX.search(field):
+        match = FIELD_TOKEN_RX.fullmatch(text)
+        if match and _entropy_ok(match.group(1), '', field):
+            found.append(Finding('GENERIC_SECRET', match.start(1), match.end(1), sha256(match.group(1))))
     for rule, pattern in protected:
         for match in pattern.finditer(text):
             if match.end() > match.start():

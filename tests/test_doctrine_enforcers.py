@@ -752,9 +752,9 @@ def test_kanban_worker_sessions_are_found_on_the_board_without_env(home, monkeyp
     kanban_board(home / 'kanban.db', [], created={'t_eeee55': {'creator_task_id': 't_aaaa11'}})
     with __import__('sqlite3').connect(home / 'kanban.db') as conn:
         conn.execute("INSERT INTO task_events (task_id, kind, payload) VALUES ('t_ffff66', 'owner_admitted', ?)",
-                     (json.dumps({'session_id': 'ghost'}),))
+                     (json.dumps({'session_id': 'ghost', 'db': str(home / 'state.db')}),))
         conn.execute("INSERT INTO task_events (task_id, kind, payload) VALUES ('t_eeee55', 'owner_admitted', ?)",
-                     (json.dumps({'session_id': 'made-by-worker'}),))
+                     (json.dumps({'session_id': 'made-by-worker', 'db': str(home / 'state.db')}),))
     enforcer.gate('read_file', {'path': 'x'}, session_id='ghost', turn_id='t')
     assert records(home, 'refusals.jsonl')[-1]['actor'] == 'unbound:kanban:t_ffff66'
     enforcer.gate('read_file', {'path': 'x'}, session_id='made-by-worker', turn_id='t')
