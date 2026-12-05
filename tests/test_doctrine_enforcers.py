@@ -631,3 +631,88 @@ def test_child_registry_is_bounded(home, monkeypatch):
     for index in range(4):
         enforcer.gate('read_file', {'path': 'x'}, session_id=f'owner{index}', turn_id='t')
     assert len(enforcer.owner_sessions) == 2
+
+
+# ----------------------------------------------------------------------------- shared owner process
+def kanban_board(path, rows):
+    import sqlite3
+    conn = sqlite3.connect(path)
+    conn.execute('CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, run_id INTEGER, kind TEXT, '
+                 'payload TEXT, created_at INTEGER)')
+    for task, session in rows:
+        conn.execute("INSERT INTO task_events (task_id, kind, payload) VALUES (?, 'owner_admitted', ?)",
+                     (task, json.dumps({'session_id': session, 'pid': 1})))
+    conn.commit()
+    conn.close()
+
+
+def test_kanban_worker_sessions_are_found_on_the_board_without_env(home, monkeypatch):
+    # One owner process serves every kanban worker session; the plugin sees no HERMES_KANBAN_TASK.
+    home.mkdir()
+    kanban_board(home / 'kanban.db', [('t_aaaa11', 'local-worker-1')])
+    enforcer = make(home)
+    blocked = enforcer.gate('send_message', {'text': 'x'}, session_id='local-worker-1', turn_id='t')
+    assert blocked['action'] == 'block' and 'kanban:unassigned' not in blocked['message']
+    assert records(home, 'refusals.jsonl')[-1]['actor'] == 'worker:kanban:t_aaaa11'
+    assert enforcer.gate('send_message', {'text': 'x'}, session_id='percy-chat', turn_id='t') is None
+    # A "not kanban" answer is cached briefly, then checked again (a late admission is still found).
+    kanban_board_add = __import__('sqlite3').connect(home / 'kanban.db')
+    kanban_board_add.execute("INSERT INTO task_events (task_id, kind, payload) VALUES "
+                             "('t_bbbb22', 'owner_admitted', ?)", (json.dumps({'session_id': 'percy-chat'}),))
+    kanban_board_add.commit()
+    kanban_board_add.close()
+    assert enforcer.gate('send_message', {'text': 'x'}, session_id='percy-chat', turn_id='t') is None
+    monkeypatch.setattr('axiom_agent.enforce.runtime.NEGATIVE_TTL', 0.0)
+    assert enforcer.gate('send_message', {'text': 'x'}, session_id='percy-chat', turn_id='t')['action'] == 'block'
+    monkeypatch.setattr('axiom_agent.enforce.runtime.MAX_CHILDREN', 1)
+    enforcer.gate('read_file', {'path': 'x'}, session_id='another', turn_id='t')
+    assert list(enforcer.kanban_cache) == ['another']
+
+
+def test_kanban_board_location_and_unreadable_board(tmp_path):
+    profile_home = tmp_path / 'root' / 'profiles' / 'writer'
+    profile_home.mkdir(parents=True)
+    kanban_board(tmp_path / 'root' / 'kanban.db', [('t_cccc33', 'sess-p')])
+    enforcer = Enforcer(Ctx(enforcement='enforce'), lambda: profile_home, env={})
+    assert enforcer.gate('send_message', {'text': 'x'}, session_id='sess-p', turn_id='t')['action'] == 'block'
+    elsewhere = tmp_path / 'elsewhere.db'
+    kanban_board(elsewhere, [('t_dddd44', 'sess-o')])
+    override = Enforcer(Ctx(enforcement='enforce'), lambda: tmp_path / 'root', env={'HERMES_KANBAN_DB': str(elsewhere)})
+    assert override.gate('send_message', {'text': 'x'}, session_id='sess-o', turn_id='t')['action'] == 'block'
+    (tmp_path / 'broken.db').write_text('not a database')
+    broken = Enforcer(Ctx(enforcement='enforce'), lambda: tmp_path / 'root',
+                      env={'HERMES_KANBAN_DB': str(tmp_path / 'broken.db')})
+    result = broken.gate('read_file', {'path': 'x'}, session_id='s', turn_id='t')
+    assert result['action'] == 'block' and 'kanban board unreadable' in result['message']
+    assert broken.gate('read_file', {'path': 'x'}, session_id='', turn_id='t') is None   # no session id
+
+
+def test_bindings_and_counts_are_shared_across_plugin_instances(home):
+    first, second = make(home), make(home)
+    first.subagent_start(parent_session_id='o', child_session_id='child-x')
+    assert second.gate('send_message', {'text': 'x'}, session_id='child-x', turn_id='t')['action'] == 'block'
+    for _ in range(24):
+        (first if _ % 2 else second).gate('read_file', {'path': 'a'}, session_id='child-x', turn_id='t')
+    assert first.gate('read_file', {'path': 'a'}, session_id='child-x', turn_id='t')['action'] == 'block'
+    stored = next((home / 'axiom' / 'sessions').iterdir())
+    assert 'child-x' not in stored.name and stored.stat().st_mode & 0o777 == 0o600
+    stored.write_text('{"manifest": {"label": "owner"}}')
+    third = make(home)
+    assert third.gate('read_file', {'path': 'a'}, session_id='child-x', turn_id='t')['action'] == 'block'
+    stored.write_text('[]')
+    assert third.gate('read_file', {'path': 'a'}, session_id='child-x', turn_id='t')['action'] == 'block'
+
+
+def test_counts_file_is_bounded_and_fails_closed_when_malformed(home, monkeypatch):
+    monkeypatch.setattr('axiom_agent.enforce.runtime.MAX_COUNTS', 2)
+    enforcer = make(home)
+    for index in range(3):
+        enforcer.subagent_start(parent_session_id='o', child_session_id=f'c{index}')
+        enforcer.gate('read_file', {'path': 'a'}, session_id=f'c{index}', turn_id='t')
+    assert len(json.loads((home / 'axiom' / 'counts.json').read_text())) == 2
+    (home / 'axiom' / 'counts.json').write_text('[]')
+    assert enforcer.gate('read_file', {'path': 'a'}, session_id='c1', turn_id='t')['action'] == 'block'
+    from axiom_agent.enforce.common import sha256
+    key = 'session:' + sha256('c1')[:32]
+    (home / 'axiom' / 'counts.json').write_text(json.dumps({key: 'many'}))
+    assert enforcer.gate('read_file', {'path': 'a'}, session_id='c1', turn_id='t')['action'] == 'block'

@@ -6,12 +6,15 @@ In ``enforce`` any error inside a gate blocks the call (fail closed) and is reco
 """
 import json
 import os
+from pathlib import Path
+import sqlite3
 import threading
+import time
 import uuid
 
 from .common import (CONFIG_CAP, LEDGER, MANIFESTS, PROTECTED, REFUSALS, SCOPES, STANDING, ConfigError,
                      append_jsonl, inner_calls, is_network_egress, mode_is_valid, norm_tool, now_utc,
-                     read_capped, resolve_mode, short_id, state_dir, tool_base, write_json_atomic)
+                     read_capped, resolve_mode, sha256, short_id, state_dir, tool_base, write_json_atomic)
 from .axiom_delegation_gate import (DEFAULTS, ScopeManifest, check_call, check_delegation,
                                     child_manifest_for_card, load_scopes, load_worker_manifest,
                                     manifest_path)
@@ -22,6 +25,10 @@ PLUGIN = 'hermes-axiom-agent'
 REDACT_FIELDS = {'write_file': ('content',), 'patch': ('new_string', 'patch')}
 DELEGATING = {'delegate_task', 'kanban_create'}
 MAX_CHILDREN = 4096
+MAX_COUNTS = 4096
+NEGATIVE_TTL = 60.0   # seconds before a "not a kanban session" answer is checked again
+KANBAN_QUERY = ("SELECT task_id FROM task_events WHERE kind = 'owner_admitted' AND instr(payload, ?) > 0 "
+                "ORDER BY id DESC LIMIT 1")
 FIX_HINT = ('Fix plugins.entries.hermes-axiom-agent.settings.enforcement or the files in '
             '<HERMES_HOME>/axiom/, or set enforcement: log.')
 
@@ -33,8 +40,8 @@ class Enforcer:
         self.env = os.environ if env is None else env
         self.taint = TaintBook()
         self.children: dict[str, ScopeManifest] = {}
-        self.counts: dict[str, int] = {}
         self.owner_sessions: set[str] = set()
+        self.kanban_cache: dict[str, tuple[str, float]] = {}
         self.degraded = False
         self._lock = threading.Lock()
 
@@ -59,16 +66,95 @@ class Enforcer:
         return load_scopes(state / SCOPES), load_protected(state / PROTECTED)
 
     def _scope(self, session_id, scopes, state):
-        """(count key, manifest, actor) for the session making a call."""
+        """(count key, manifest, actor) for the session making a call. Bound subagents are kept in
+        memory and on disk (``sessions/``), so another plugin instance in the same home sees them."""
         sid = str(session_id or '')
         with self._lock:
             child = self.children.get(sid) if sid else None
+        if child is None and sid:
+            text = read_capped(self._session_file(state, sid))
+            if text is not None:
+                try:
+                    child = ScopeManifest.from_json(json.loads(text)['manifest'])
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise ConfigError('stored session scope is malformed') from exc
         if child is not None:
-            return f'session:{sid}', child, f'worker:subagent:{short_id(sid)}'
-        task = self.env.get('HERMES_KANBAN_TASK')
+            return f'session:{sha256(sid)[:32]}', child, f'worker:subagent:{short_id(sid)}'
+        task = self._kanban_task(sid)
         if task:
             return f'kanban:{task}', load_worker_manifest(state, task, scopes), f'worker:kanban:{task}'
         return 'owner', ScopeManifest.owner(), 'owner'
+
+    @staticmethod
+    def _session_file(state, sid: str) -> Path:
+        return state / 'sessions' / f'{sha256(sid)[:32]}.json'
+
+    def _kanban_db(self) -> Path | None:
+        override = self.env.get('HERMES_KANBAN_DB')
+        if override:
+            return Path(override)
+        home = Path(self.home())
+        for candidate in (home / 'kanban.db',
+                          home.parent.parent / 'kanban.db' if home.parent.name == 'profiles' else None):
+            if candidate is not None and candidate.exists():
+                return candidate
+        return None
+
+    def _kanban_task(self, sid: str) -> str | None:
+        """The kanban task a session works for. ``HERMES_KANBAN_TASK`` when this process has it (a
+        dedicated worker process); otherwise the board's ``owner_admitted`` event for the session,
+        because a shared owner process serves every worker session with one environment."""
+        task = self.env.get('HERMES_KANBAN_TASK')
+        if task:
+            return task
+        if not sid:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            cached = self.kanban_cache.get(sid)
+        if cached is not None and (cached[0] or now - cached[1] < NEGATIVE_TTL):
+            return cached[0] or None
+        db = self._kanban_db()
+        found = ''
+        if db is not None:
+            try:
+                conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=2)
+                try:
+                    row = conn.execute(KANBAN_QUERY, (json.dumps(sid),)).fetchone()
+                finally:
+                    conn.close()
+            except sqlite3.Error as exc:
+                raise ConfigError('kanban board unreadable') from exc
+            found = row[0] if row and isinstance(row[0], str) else ''
+        with self._lock:
+            self.kanban_cache.pop(sid, None)
+            while self.kanban_cache and len(self.kanban_cache) >= MAX_CHILDREN:
+                self.kanban_cache.pop(next(iter(self.kanban_cache)))
+            self.kanban_cache[sid] = (found, now)
+        return found or None
+
+    def _next_count(self, state, key: str) -> int:
+        """Calls already made in a scope, then +1; shared across plugin instances via counts.json."""
+        import fcntl
+        lock_fd = os.open(state / '.counts.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            path = state / 'counts.json'
+            text = read_capped(path, CONFIG_CAP * 16)
+            data = json.loads(text) if text else {}
+            if not isinstance(data, dict):
+                raise ConfigError('counts.json is malformed')
+            made = data.pop(key, 0)
+            if not isinstance(made, int):
+                raise ConfigError('counts.json is malformed')
+            data[key] = made + 1
+            while len(data) > MAX_COUNTS:
+                data.pop(next(iter(data)))
+            write_json_atomic(path, data)
+            return made
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
 
     def _bump_standing(self, state, actor: str, rule: str) -> None:
         """Article I failure counter in standing.json (read by the standing plugin/dashboard)."""
@@ -146,10 +232,7 @@ class Enforcer:
                         actor = f'unbound:{short_id(sid)}'
                     elif len(self.owner_sessions) < MAX_CHILDREN:
                         self.owner_sessions.add(sid)
-            with self._lock:
-                calls_made = self.counts.get(key, 0)
-                if not manifest.is_owner:
-                    self.counts[key] = calls_made + 1
+            calls_made = 0 if manifest.is_owner else self._next_count(state, key)
             results = self._judge(tool, args, manifest, calls_made, sid, turn_id, protected)
             for inner_tool, inner_args in inner_calls(tool, args):
                 results += self._judge(inner_tool, inner_args, manifest, calls_made, sid, turn_id, protected)
@@ -251,6 +334,9 @@ class Enforcer:
             base = scopes['subagent']
             child = ScopeManifest(base.layers, base.max_standing_level, base.can_send_external,
                                   base.max_tool_calls, label) if parent.is_owner else parent.narrow(base, label)
+            path = self._session_file(state, str(child_session_id))
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            write_json_atomic(path, {'manifest': child.to_json()})
             with self._lock:
                 if len(self.children) >= MAX_CHILDREN:
                     self.children.pop(next(iter(self.children)))

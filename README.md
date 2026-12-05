@@ -169,7 +169,7 @@ rewrite its arguments (`modify`). Hermes v0.23.6 has no `pre_subagent_spawn`,
 | Moment | Hook used |
 |---|---|
 | Subagent spawn | `pre_tool_call` on `delegate_task` checks the request; `subagent_start` binds the child's scope |
-| Kanban worker spawn | `pre_tool_call` on `kanban_create`; `post_tool_call` stores the card's scope; `on_kanban_worker_spawned` records it; the worker process loads it from `HERMES_KANBAN_TASK` |
+| Kanban worker spawn | `pre_tool_call` on `kanban_create`; `post_tool_call` stores the card's scope; `on_kanban_worker_spawned` records it; the worker's session is matched to its card by `HERMES_KANBAN_TASK`, or, when one Hermes process serves every worker, by the board's `owner_admitted` event for that session |
 | Untrusted read | `pre_tool_call` on the read itself (marked before it runs) |
 | Handoff and log writes | `pre_tool_call` `modify` on `write_file`/`patch` to handoff-like paths and on kanban/memory records |
 | End of turn | `on_session_end` clears that turn's taint |
@@ -193,8 +193,11 @@ parent's and its own default on every axis, so no child is broader than its
 parent, including grandchildren. A call outside scope is blocked with an Axioma
 STOP, a failure is added to the actor's count in `standing.json`, and the refusal
 is recorded. A delegation request asking for toolsets the parent's allow-list
-does not name is blocked. If binding a subagent ever fails, sessions the gate has
-not already seen get an allow-nothing scope until restart.
+does not name is blocked. Subagent scopes and call counts are kept on disk too
+(`sessions/`, `counts.json`), so every plugin instance in the same Hermes home
+sees them. If binding a subagent ever fails, sessions the gate has not already
+seen get an allow-nothing scope until restart. A malformed or unreadable scope
+file, count file or kanban board blocks the call (fail closed).
 
 Defaults can be changed in `<HERMES_HOME>/axiom/scopes.json`:
 
@@ -254,6 +257,8 @@ All under `<HERMES_HOME>/axiom/`, files 0600, one JSON object per line:
 - `ledger.jsonl`: `TAINT`, `SCOPE_BIND`, `REDACT`, `WOULD_REDACT`.
 - `standing.json`: `actors.<actor>.failures` for Article I blocks.
 - `manifests/<task_id>.json`: the scope stored for each kanban card.
+- `sessions/<hash>.json` and `counts.json`: bound subagent scopes and per-scope
+  call counts (counts keep the newest 4,096 scopes; session files are not pruned).
 
 Session ids are stored only as a 12-character hash prefix.
 
@@ -282,8 +287,13 @@ Session ids are stored only as a 12-character hash prefix.
 - **Detection.** Pattern detection misses secrets with no known shape and no
   keyword nearby, and can flag look-alikes. Use `protected_patterns.txt` for
   owner-specific values.
-- **State.** Taint, subagent bindings and tool counts live in memory per Hermes
-  process; a restart starts them clean.
+- **State.** Taint lives in memory per plugin instance; a restart starts it clean.
+- **Hot install.** Restart Hermes after enabling this plugin. On a long-running
+  Hermes process that loaded it through `hermes plugins enable` without a
+  restart, the parent session's calls were gated but its subagent's tool calls
+  did not reach the gate (observed 2026-12-05, log-only). The same flow passes
+  through Hermes's real hook dispatch in a fresh process; see
+  `tests/hermes_runtime_check.py`.
 
 ## What it will not do
 
