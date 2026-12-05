@@ -34,13 +34,13 @@ def owner_additions(home: Path, cap: int | None = None) -> str:
     return capped(text, cap, '\n[Owner additions truncated.]') if cap is not None else text
 
 
-def build_context(doctrine: Doctrine, active: set[str], home: Path, form: str) -> str:
+def build_context(doctrine: Doctrine, active: set[str], home: Path, form: str, builtin: str | None = None) -> str:
     if form == 'full':
-        states = '\n'.join(f'{article.number}: {article_state(article, active)}'
+        states = '\n'.join(f'{article.number}: {article_state(article, active, builtin)}'
                            for article in doctrine.articles)
         base = doctrine.text + '\nInstall state:\n' + states + '\n' + FOOTER
         cap = FULL_CAP
     else:
-        base, cap = compact_context(doctrine, active), COMPACT_CAP
+        base, cap = compact_context(doctrine, active, builtin), COMPACT_CAP
     base = capped(base, cap, '\n[Doctrine truncated; /doctrine show for full text.]')
     return base + owner_additions(home, cap=OWNER_CAP)

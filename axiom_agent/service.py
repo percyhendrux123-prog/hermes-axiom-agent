@@ -1,6 +1,7 @@
 """The read-only /doctrine command and context callback."""
 from .context import build_context, owner_additions
 from .doctrine import FOOTER, article_state, load_doctrine
+from .enforce.common import resolve_mode
 from .state import read_states
 
 
@@ -24,7 +25,7 @@ class DoctrineService:
         home = self.home()
         states = read_states(self.ctx, home)
         active = {name for name, state in states.items() if state.enabled is True}
-        return {'context': build_context(self.doctrine, active, home, form)}
+        return {'context': build_context(self.doctrine, active, home, form, resolve_mode(self.ctx))}
 
     def command(self, raw='', **kwargs) -> str:
         if not isinstance(raw, str):
@@ -46,10 +47,11 @@ class DoctrineService:
         if args == ['status']:
             rows = ['No. | Article | Enforcer(s) | State']
             count = 0
+            builtin = resolve_mode(self.ctx)
             for article in self.doctrine.articles:
                 names = ', '.join(article.enforcers) or 'none (doctrine only)'
-                state = article_state(article, active)
-                count += bool(set(article.enforcers) & active)
+                state = article_state(article, active, builtin)
+                count += state.startswith('ENFORCED')
                 rows.append(f'{article.number} | {article.title} | {names} | {state}')
             rows.extend((FOOTER, f'{count} of 9 enforced on this install'))
         else:

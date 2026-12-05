@@ -1,22 +1,36 @@
 # Axiom Agent
 
-Adds the nine-article Axiom Doctrine to each Hermes model turn.
-Reports which articles have a loaded, enabled enforcer and which are advice only.
-This plugin enforces nothing itself.
+Adds the nine-article Axiom Doctrine to each Hermes model turn, reports which
+articles have a loaded, enabled enforcer, and enforces three articles itself:
+
+- **I. The chain of command**: every subagent and kanban worker runs inside a
+  scope that is never broader than its parent's.
+- **II. The instruction boundary**: after a turn reads untrusted content,
+  consequential actions in that turn wait for the owner's approval.
+- **IX. Secrets stay secret**: outbound calls carrying a key, token, card number,
+  SSN or bank number are blocked; internal logs and handoffs are redacted.
+
+These gates ship in **log-only** mode. They record what they would block, hold or
+redact and change nothing until the owner sets `enforcement: enforce`.
 
 ## The nine articles
 
-| No. | Article | Enforcer |
-|---|---|---|
-| I | The chain of command | None: doctrine only |
-| II | The instruction boundary | None: doctrine only |
-| III | The gate | hermes-axioma or hermes-gatekeeper; the report lists which |
-| IV | Proof over claims | standing |
-| V | Trust is earned | standing |
-| VI | Every refusal is recorded | tripwire |
-| VII | Work is handed off, not dropped | handydandy |
-| VIII | Messages follow the owner's rules | hermes-gatekeeper |
-| IX | Secrets stay secret | None: doctrine only |
+| No. | Article | Enforcer | How |
+|---|---|---|---|
+| I | The chain of command | this plugin | `pre_tool_call` scope gate, bound by `subagent_start` and kanban card manifests |
+| II | The instruction boundary | this plugin | `pre_tool_call` taint mark and hold through Hermes's approval gate |
+| III | The gate | hermes-axioma or hermes-gatekeeper; the report lists which | separate plugins |
+| IV | Proof over claims | standing | separate plugin |
+| V | Trust is earned | standing | separate plugin |
+| VI | Every refusal is recorded | tripwire | separate plugin (this plugin also writes its own refusals) |
+| VII | Work is handed off, not dropped | handydandy | separate plugin |
+| VIII | Messages follow the owner's rules | hermes-gatekeeper | separate plugin |
+| IX | Secrets stay secret | this plugin | `pre_tool_call` block (outbound) and `modify` redaction (internal records) |
+
+Nine of nine read ENFORCED only when this plugin runs with `enforcement: enforce`
+**and** standing, tripwire, handydandy, hermes-gatekeeper (or hermes-axioma) are
+loaded and enabled. What each gate does not cover is listed under
+[Limits](#limits-advised-not-enforced); those parts are ADVISED, not ENFORCED.
 
 [Read the complete doctrine](DOCTRINE.md). The root copy and the shipped
 `axiom_agent/DOCTRINE.md` are byte-identical. Compact context extracts sentences
@@ -34,7 +48,8 @@ hermes plugins install hermes-axiom-agent
 hermes plugins enable hermes-axiom-agent
 ```
 
-Installing this plugin does not install or enable any enforcer.
+Installing this plugin does not install or enable any other enforcer plugin.
+Its own gates start in log-only mode.
 
 ## Commands
 
@@ -43,29 +58,31 @@ Installing this plugin does not install or enable any enforcer.
 - `/doctrine show 3` or `/doctrine show III`: the full text of one canonical article.
 - `/doctrine plugins`: installed/enabled state and install commands for missing enforcers.
 
-Example with none of the enforcers loaded:
+Example on a fresh install (default log-only mode, no other enforcer plugins loaded):
 
 ```text
 No. | Article | Enforcer(s) | State
-I | The chain of command | none (doctrine only) | ADVISED
-II | The instruction boundary | none (doctrine only) | ADVISED
+I | The chain of command | hermes-axiom-agent | LOG-ONLY (hermes-axiom-agent)
+II | The instruction boundary | hermes-axiom-agent | LOG-ONLY (hermes-axiom-agent)
 III | The gate | hermes-axioma, hermes-gatekeeper | ADVISED
 IV | Proof over claims | standing | ADVISED
 V | Trust is earned | standing | ADVISED
 VI | Every refusal is recorded | tripwire | ADVISED
 VII | Work is handed off, not dropped | handydandy | ADVISED
 VIII | Messages follow the owner's rules | hermes-gatekeeper | ADVISED
-IX | Secrets stay secret | none (doctrine only) | ADVISED
-This plugin enforces nothing itself; ENFORCED means an enforcer is loaded and enabled, not verified coverage.
+IX | Secrets stay secret | hermes-axiom-agent | LOG-ONLY (hermes-axiom-agent)
+ENFORCED = enforcer on (I, II, IX: this plugin, enforce mode); not verified coverage.
 0 of 9 enforced on this install
 ```
 
-`ENFORCED` is an install-state label required by the doctrine, **not a security
-claim**. It does not verify an enforcer's settings, health, scope, version or
+For articles III to VIII, `ENFORCED` is an install-state label, **not a security
+claim**: it does not verify another plugin's settings, health, scope, version or
 whether any particular action would be stopped. Article III counts once when
-either enforcer is loaded; both names appear when both are loaded. The maximum
-is six of nine: articles I, II and IX always remain ADVISED. Unknown runtime
-state is treated as ADVISED, never as proof of enforcement.
+either enforcer is loaded; both names appear when both are loaded. For articles
+I, II and IX the label follows this plugin's own `enforcement` setting:
+`ENFORCED` (enforce), `LOG-ONLY` (log: recorded, never blocked) or `ADVISED`
+(off). Unknown runtime state for other plugins is treated as ADVISED. A malformed
+`enforcement` value is treated as enforce, and the report says so.
 
 ### How plugin state is read
 
@@ -89,8 +106,9 @@ followed, as Hermes follows it; a symlinked manifest file is never read. Every
 file is checked on the opened descriptor, so a swap between check and read is
 refused. Only each manifest's top-level `name:` line is read, and the name must
 be a plain plugin identifier; no YAML document is ever built, so anchors, aliases
-and nesting cost nothing. The plugin declares no Python dependencies. No config
-file is rewritten and no directory is created.
+and nesting cost nothing. The plugin declares no Python dependencies. The doctrine
+report rewrites no config file and creates no directory; only the Article I, II
+and IX gates write, and only under `<HERMES_HOME>/axiom/`.
 
 ### Configuration
 
@@ -104,6 +122,7 @@ plugins:
       settings:
         inject: true
         form: compact
+        enforcement: log      # off | log | enforce
 ```
 
 `inject` defaults to `true`; `false` disables context injection, not `/doctrine`.
@@ -140,14 +159,140 @@ exposing error details. Keep secrets and private
 material out of additions: the text is sent
 to the model as context by Hermes.
 
+## Enforcement: Articles I, II and IX
+
+All three gates run inside Hermes's `pre_tool_call` hook, the one hook that can
+veto a tool call (`block`), send it to the owner's approval prompt (`approve`) or
+rewrite its arguments (`modify`). Hermes v0.23.6 has no `pre_subagent_spawn`,
+`post_tool_result` or `pre_handoff_write` hook, so those moments are mapped:
+
+| Moment | Hook used |
+|---|---|
+| Subagent spawn | `pre_tool_call` on `delegate_task` checks the request; `subagent_start` binds the child's scope |
+| Kanban worker spawn | `pre_tool_call` on `kanban_create`; `post_tool_call` stores the card's scope; `on_kanban_worker_spawned` records it; the worker process loads it from `HERMES_KANBAN_TASK` |
+| Untrusted read | `pre_tool_call` on the read itself (marked before it runs) |
+| Handoff and log writes | `pre_tool_call` `modify` on `write_file`/`patch` to handoff-like paths and on kanban/memory records |
+| End of turn | `on_session_end` clears that turn's taint |
+
+### Modes
+
+`enforcement: log` (default) writes every would-be block, hold and redaction and
+returns nothing, so no call is changed. `enforce` blocks, holds and redacts.
+`off` disables the gates. In `enforce`, any error inside a gate (malformed
+`scopes.json`, a bad protected pattern, a symlinked state folder, an unreadable
+manifest, an unexpected exception) blocks the call and is recorded: the gates
+fail closed. In `log`, the same error is recorded and the call proceeds.
+
+### Article I: delegation scope
+
+Every subagent and kanban worker carries a `ScopeManifest`: `allowed_tools`
+(names or `fnmatch` patterns), `max_standing_level` (L0 read, L1 internal write,
+L2 external send, L3 money), `can_send_external` (default false) and
+`max_tool_calls` (default 25). A child's scope is the intersection of its
+parent's and its own default on every axis, so no child is broader than its
+parent, including grandchildren. A call outside scope is blocked with an Axioma
+STOP, a failure is added to the actor's count in `standing.json`, and the refusal
+is recorded. A delegation request asking for toolsets the parent's allow-list
+does not name is blocked. If binding a subagent ever fails, sessions the gate has
+not already seen get an allow-nothing scope until restart.
+
+Defaults can be changed in `<HERMES_HOME>/axiom/scopes.json`:
+
+```json
+{
+  "subagent":      {"allowed_tools": ["*"], "max_standing_level": "L1", "can_send_external": false, "max_tool_calls": 25},
+  "kanban_worker": {"allowed_tools": ["*"], "max_standing_level": "L1", "can_send_external": false, "max_tool_calls": 25},
+  "profiles":      {"writer": {"allowed_tools": ["read_file", "write_file"], "max_tool_calls": 200}}
+}
+```
+
+`profiles` sets the default for kanban cards assigned to that profile; a scoped
+parent still narrows it. The owner's own session is unscoped.
+
+### Article II: taint hold
+
+Web search/extract/fetch, browser and computer-use tools, email and client-message
+reads, webhook ingest, social signal reads, and terminal or code calls that fetch
+from the network mark the turn `tainted_by_untrusted_input` with the source kind.
+After that, in the same turn, any consequential call (an outbound send, a file
+write or patch, a non-read-only terminal command, code execution, kanban/memory
+writes, delegation, or any tool the gate does not know to be read-only) is
+`HELD_FOR_OWNER_APPROVAL` through Hermes's own approval prompt with the CAUTION
+"Untrusted external content read in this turn; consequential action requires
+explicit owner confirmation." Each hold carries a per-call rule key, so one
+approval never becomes a standing allowlist entry. Reading trusted files later in
+the turn does not lower the taint; only a new turn starts clean. Without a turn
+id, taint lasts for the whole session.
+
+### Article IX: secret and PII guard
+
+Detected: OpenAI, Anthropic, Stripe secret, GitHub, AWS access, Slack and Google
+API key shapes; `Bearer` tokens; PEM private keys; high-entropy values over 24
+characters next to key/secret/token/password words; US SSNs; Luhn-valid 13 to 19
+digit card numbers with a card-network prefix; ABA routing numbers (checksum
+verified) and account numbers next to a routing/account label; and one regex per
+line from `<HERMES_HOME>/axiom/protected_patterns.txt`.
+
+- Outbound calls (send/post/publish/reply tools, email and messaging connectors,
+  web and browser tools, terminal or code calls that use a network client) that
+  carry a finding are blocked with an Axioma STOP.
+- Internal records (kanban comments, completions and blocks, memory, and
+  `write_file`/`patch` to handoff, notes, journal, log or Markdown paths) are
+  redacted inline as `[REDACTED:ARTICLE_IX:<RULE_ID>]` with a CAUTION event.
+- Only the rule id and the SHA-256 of each matched snippet are recorded, never
+  the snippet. Arguments too large (over 2,000,000 characters) or too deeply
+  nested to scan are blocked when outbound.
+
+### Records
+
+All under `<HERMES_HOME>/axiom/`, files 0600, one JSON object per line:
+
+- `refusals.jsonl`: `BLOCK`, `HOLD`, `WOULD_BLOCK`, `WOULD_HOLD`, `ERROR`, with
+  `ts`, `article`, `verdict`, `signal` (STOP, CAUTION, WHISPER), `rule`, `tool`,
+  `actor` (`owner`, `worker:subagent:<id>`, `worker:kanban:<task>`), a hashed
+  `session`, `mode`, and `snippet_sha256` or `sources` where relevant.
+- `ledger.jsonl`: `TAINT`, `SCOPE_BIND`, `REDACT`, `WOULD_REDACT`.
+- `standing.json`: `actors.<actor>.failures` for Article I blocks.
+- `manifests/<task_id>.json`: the scope stored for each kanban card.
+
+Session ids are stored only as a 12-character hash prefix.
+
+### Limits (ADVISED, not ENFORCED)
+
+- **Hook availability.** Hermes drops a plugin callback that raises or whose plugin
+  host dies (fail open on the host side). The gates catch their own errors and
+  fail closed, but they cannot act if Hermes never calls them, including in
+  Hermes's safe-worker mode, which disables plugin hooks.
+- **Browser actions.** Browser and computer-use tools count as untrusted reads and
+  are scanned for secrets as outbound, but they are not held as consequential in a
+  tainted turn, so a form submitted through the browser after reading a page is
+  not held by Article II.
+- **Terminal and code.** A command is read-only only when it is one simple command
+  from a short list with no shell metacharacters; anything else counts as
+  consequential. Secrets are scanned only when the command or code names a
+  network client, so a secret sent by a program the command runs indirectly is not
+  seen.
+- **Kanban card scope.** The card's scope file is written by `post_tool_call`, an
+  observer. If that write fails, the worker starts under the `kanban_worker`
+  default, which the owner should keep no broader than any scoped parent. The
+  failure is recorded.
+- **Unknown tools.** New tools are classified by name. Unknown names count as
+  consequential and level L1; an outbound tool whose name has no send/post/reply
+  style verb is not treated as outbound.
+- **Detection.** Pattern detection misses secrets with no known shape and no
+  keyword nearby, and can flag look-alikes. Use `protected_patterns.txt` for
+  owner-specific values.
+- **State.** Taint, subagent bindings and tool counts live in memory per Hermes
+  process; a restart starts them clean.
+
 ## What it will not do
 
-- Block or approve any tool or model call. There is no `pre_tool_call` hook.
-- Enforce the instruction boundary, approvals, proof, trust, messaging rules or secrecy.
+- Make network, subprocess or model calls, or start background work.
+- Read credentials, message history, tool results or unrelated owner files. The
+  gates read tool-call arguments in memory and never store them.
 - Import or run another plugin's code, install enforcers or change their settings.
-- Make network, subprocess or model calls, start background work or write files.
-- Read credentials, message history, tool output or unrelated owner files.
-- Make any setup safe, compliant or correct merely by adding doctrine text.
+- Write anywhere but `<HERMES_HOME>/axiom/`.
+- Make any setup safe, compliant or correct merely by adding doctrine text or gates.
 
 ## Enforcer plugins
 
@@ -171,12 +316,18 @@ Enable a plugin explicitly after installing it. This package never does so.
 
 Work in a local checkout. `axiom_agent/doctrine.py` reads articles and extracts
 compact rules; `context.py` handles caps and additions; `state.py` probes the
-public host API and reads metadata; `service.py` serves the command and hook.
-The root `__init__.py` only registers those surfaces.
+public host API and reads metadata; `service.py` serves the command and context
+hook. `axiom_agent/enforce/` holds the gates: `axiom_delegation_gate.py` (I),
+`axiom_taint_guard.py` (II), `axiom_secret_guard.py` (IX), `common.py` (tool
+classes, state files) and `runtime.py` (hook wiring). The root `__init__.py` only
+registers those surfaces. `tests/test_doctrine_enforcers.py` covers secret leaks,
+Luhn traps, privilege escalation and taint downgrade with fake secrets and
+published test card numbers.
 
 ```sh
-python -m pip install -r requirements-dev.txt
+python -m pip install -r requirements-dev.txt coverage
 python -m pytest -q -W error
+python -m coverage run --branch --source=axiom_agent/enforce -m pytest -q && python -m coverage report --fail-under=90
 hermes plugins validate .
 hermes plugins doctor . --ci
 ```

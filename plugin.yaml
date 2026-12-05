@@ -1,12 +1,12 @@
 name: hermes-axiom-agent
 title: Axiom Agent
-version: "0.1.0"
-description: "Adds the nine-article Axiom Doctrine and reports enabled enforcer plugins. Enforces nothing itself."
+version: "0.2.0"
+description: "Adds the nine-article Axiom Doctrine, reports enabled enforcer plugins, and enforces Articles I, II and IX itself with tool-call gates (log-only by default)."
 author: Percy Keith Stewart
 license: MIT
 api_version: 1
 provides_tools: []
-provides_hooks: [pre_llm_call]
+provides_hooks: [pre_llm_call, pre_tool_call, post_tool_call, subagent_start, on_kanban_worker_spawned, on_session_end]
 config_schema:
   inject:
     type: bool
@@ -17,3 +17,8 @@ config_schema:
     choices: [compact, full]
     default: compact
     description: "Compact is capped at 1800 characters; full at 4000. Owner additions have a separate 800-character cap."
+  enforcement:
+    type: str
+    choices: ["off", log, enforce]
+    default: log
+    description: "Articles I, II and IX gates. log records what would be blocked, held or redacted and changes nothing; enforce blocks, holds and redacts; off disables them. An invalid value is treated as enforce."

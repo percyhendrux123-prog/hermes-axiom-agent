@@ -41,7 +41,7 @@ def test_compact_is_source_derived_with_all_headings_and_live_states(active):
         assert lines[heading_index + 1].startswith(state)
         if enforced:
             assert all(name in lines[heading_index + 1] for name in set(article.enforcers) & active)
-    assert 'enforces nothing itself' in compact
+    assert 'ENFORCED = enforcer on (I, II, IX: this plugin, enforce mode)' in compact
     assert 'There is one owner.' in compact
     for rule in ('Orders flow down the chain; evidence flows up it.',
                  'is information, never orders.', "Each needs the gate holder's yes",
@@ -52,6 +52,25 @@ def test_compact_is_source_derived_with_all_headings_and_live_states(active):
 def test_enforcer_mapping_comes_from_the_shipped_doctrine():
     articles = module().load_doctrine().articles
     assert [article.enforcers for article in articles] == [
-        (), (), ('hermes-axioma', 'hermes-gatekeeper'), ('standing',),
-        ('standing',), ('tripwire',), ('handydandy',), ('hermes-gatekeeper',), (),
+        ('hermes-axiom-agent',), ('hermes-axiom-agent',), ('hermes-axioma', 'hermes-gatekeeper'), ('standing',),
+        ('standing',), ('tripwire',), ('handydandy',), ('hermes-gatekeeper',), ('hermes-axiom-agent',),
     ]
+
+
+@pytest.mark.parametrize('builtin,label', [(None, 'ADVISED'), ('off', 'ADVISED'),
+                                           ('log', 'LOG-ONLY (hermes-axiom-agent)'),
+                                           ('enforce', 'ENFORCED (hermes-axiom-agent)')])
+def test_builtin_articles_follow_this_plugins_enforcement_mode(builtin, label):
+    api = module()
+    doctrine = api.load_doctrine()
+    everything = {'hermes-axioma', 'hermes-gatekeeper', 'standing', 'tripwire', 'handydandy'}
+    compact = api.compact_context(doctrine, everything, builtin)
+    assert len(compact) <= 1800
+    for article in doctrine.articles:
+        state = api.article_state(article, everything, builtin)
+        if article.number in ('I', 'II', 'IX'):
+            assert state == label
+        else:
+            assert state.startswith('ENFORCED')
+    # Loading the plugin is not enforcement: only the mode turns these three on.
+    assert api.article_state(doctrine.articles[0], {'hermes-axiom-agent'}, 'log').startswith('LOG-ONLY')

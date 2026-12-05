@@ -5,8 +5,10 @@ from types import SimpleNamespace
 import pytest
 
 NAMES = ('standing', 'hermes-axioma', 'tripwire', 'handydandy', 'hermes-gatekeeper')
-EXPECTED = ((), (), ('hermes-axioma', 'hermes-gatekeeper'), ('standing',),
-            ('standing',), ('tripwire',), ('handydandy',), ('hermes-gatekeeper',), ())
+SELF = 'hermes-axiom-agent'
+EXPECTED = ((SELF,), (SELF,), ('hermes-axioma', 'hermes-gatekeeper'), ('standing',),
+            ('standing',), ('tripwire',), ('handydandy',), ('hermes-gatekeeper',), (SELF,))
+FOOTER_PHRASE = 'ENFORCED = enforcer on (I, II, IX: this plugin, enforce mode)'
 
 
 def module():
@@ -28,21 +30,35 @@ def service(tmp_path, monkeypatch, active=(), **settings):
     return api.DoctrineService(Context(**settings), lambda: tmp_path)
 
 
+@pytest.mark.parametrize('mode', ['off', 'log', 'enforce'])
 @pytest.mark.parametrize('flags', list(product((False, True), repeat=5)))
-def test_status_table_for_every_enforcer_combination(tmp_path, monkeypatch, flags):
+def test_status_table_for_every_enforcer_combination(tmp_path, monkeypatch, flags, mode):
     active = {name for name, enabled in zip(NAMES, flags) if enabled}
-    report = service(tmp_path, monkeypatch, active).command('')
+    report = service(tmp_path, monkeypatch, active, enforcement=mode).command('')
     rows = [line for line in report.splitlines() if ' | ' in line][1:]
     assert len(rows) == 9
     count = 0
     for row, enforcers in zip(rows, EXPECTED):
         state = row.split(' | ')[-1]
         available = set(enforcers) & active
+        if SELF in enforcers:
+            expected = {'off': 'ADVISED', 'log': 'LOG-ONLY (hermes-axiom-agent)',
+                        'enforce': 'ENFORCED (hermes-axiom-agent)'}[mode]
+            assert state == expected
+            count += mode == 'enforce'
+            continue
         assert state.startswith('ENFORCED' if available else 'ADVISED')
         assert all(name in state for name in available)
         count += bool(available)
     assert report.endswith(f'{count} of 9 enforced on this install')
-    assert 'enforces nothing itself' in report
+    assert FOOTER_PHRASE in report
+    if mode == 'enforce' and len(active) == 5:
+        assert report.endswith('9 of 9 enforced on this install')
+
+
+def test_malformed_enforcement_setting_reports_the_fail_closed_mode(tmp_path, monkeypatch):
+    report = service(tmp_path, monkeypatch, enforcement='sometimes').command('')
+    assert 'I | The chain of command | hermes-axiom-agent | ENFORCED (hermes-axiom-agent)' in report
 
 
 def test_gate_lists_only_the_enabled_enforcer_in_the_state(tmp_path, monkeypatch):
@@ -89,7 +105,7 @@ def test_plugins_lists_state_and_install_line_for_missing_only(tmp_path, monkeyp
             assert f'hermes plugins install {name}' in report
         else:
             assert f'hermes plugins install {name}' not in report
-    assert 'enforces nothing itself' in report
+    assert FOOTER_PHRASE in report
 
 
 def test_inject_off_does_not_read_home_state_or_owner_file(tmp_path, monkeypatch):

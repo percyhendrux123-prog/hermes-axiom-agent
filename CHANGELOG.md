@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0
+
+- Enforce Articles I, II and IX with built-in `pre_tool_call` gates; log-only by default (`enforcement: off | log | enforce`).
+- Article I: scope manifests for subagents (`subagent_start`) and kanban workers (card manifests via `post_tool_call`, `HERMES_KANBAN_TASK`); children never broader than parents; standing failure counts.
+- Article II: per-turn taint after untrusted reads; consequential calls held through Hermes's approval gate with a per-call rule key.
+- Article IX: secret/PII detection (key shapes, Bearer, PEM, entropy near keywords, SSN, Luhn PAN, ABA routing, account numbers, owner patterns); outbound blocked, internal records redacted; only SHA-256 digests logged.
+- Fail closed in enforce mode on malformed settings, config, manifests or gate errors.
+- Records under `<HERMES_HOME>/axiom/` (refusals.jsonl, ledger.jsonl, standing.json, manifests/).
+- `/doctrine` reports LOG-ONLY / ENFORCED for I, II and IX from the plugin's own mode.
+
 ## 0.1.0
 
 - Ship the nine-article Axiom Doctrine, with compact or full per-turn context.

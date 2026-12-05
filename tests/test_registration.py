@@ -16,7 +16,7 @@ class Context:
         self.active = set()
 
     def register_hook(self, name, callback):
-        self.hooks[name] = callback
+        self.hooks.setdefault(name, []).append(callback)
 
     def register_command(self, name, handler, **metadata):
         self.commands[name] = handler
@@ -43,20 +43,33 @@ def load_plugin(monkeypatch, home):
     return ctx
 
 
-def test_register_declares_only_context_hook_and_read_only_command(tmp_path, monkeypatch):
+def hook(ctx, name):
+    (callback,) = ctx.hooks[name]
+    return callback
+
+
+def test_register_declares_context_hook_gates_and_read_only_command(tmp_path, monkeypatch):
     ctx = load_plugin(monkeypatch, lambda: tmp_path)
     manifest = yaml.safe_load((ROOT / 'plugin.yaml').read_text(encoding='utf-8'))
     assert manifest['name'] == 'hermes-axiom-agent'
     assert manifest['title'] == 'Axiom Agent'
-    assert manifest['version'] == '0.1.0'
+    assert manifest['version'] == '0.2.0'
     assert manifest['provides_tools'] == []
-    assert manifest['provides_hooks'] == list(ctx.hooks) == ['pre_llm_call']
+    assert manifest['provides_hooks'] == list(ctx.hooks) == [
+        'pre_llm_call', 'pre_tool_call', 'post_tool_call', 'subagent_start', 'on_kanban_worker_spawned',
+        'on_session_end']
+    assert len(ctx.hooks['pre_tool_call']) == 2  # gate (block/approve) and redactor (modify)
+    assert manifest['config_schema']['enforcement']['default'] == 'log'
     assert list(ctx.commands) == ['doctrine']
     assert manifest['config_schema']['inject']['default'] is True
     assert manifest['config_schema']['form']['default'] == 'compact'
-    assert set(ctx.hooks['pre_llm_call'](future_field=True)) == {'context'}
+    assert set(hook(ctx, 'pre_llm_call')(future_field=True)) == {'context'}
     assert ctx.commands['doctrine']('', future_field=True).endswith('0 of 9 enforced on this install')
+    # The doctrine surface writes nothing; only the gates write, and only under <home>/axiom/.
     assert list(tmp_path.iterdir()) == []
+    for callback in ctx.hooks['pre_tool_call']:
+        assert callback(tool_name='read_file', args={'path': 'x'}, session_id='s', turn_id='t') is None
+    assert [p.name for p in tmp_path.iterdir()] == ['axiom']
 
 
 def test_canonical_home_is_dynamic_and_not_an_environment_guess(tmp_path, monkeypatch):
@@ -70,16 +83,17 @@ def test_canonical_home_is_dynamic_and_not_an_environment_guess(tmp_path, monkey
     assert 'Owner-added rule.' not in ctx.commands['doctrine']('show')
     selected[0] = second
     assert 'Owner-added rule.' in ctx.commands['doctrine']('show')
-    assert 'Owner-added rule.' in ctx.hooks['pre_llm_call']()['context']
+    assert 'Owner-added rule.' in hook(ctx, 'pre_llm_call')()['context']
     monkeypatch.delenv('HERMES_HOME')
     assert 'Owner-added rule.' in ctx.commands['doctrine']('show')
 
 
 def test_public_runtime_state_is_refreshed_for_each_turn(tmp_path, monkeypatch):
     ctx = load_plugin(monkeypatch, lambda: tmp_path)
-    assert 'ENFORCED' not in ctx.hooks['pre_llm_call']()['context'].split('This plugin')[0]
+    assert 'ENFORCED (' not in hook(ctx, 'pre_llm_call')()['context']
+    assert 'LOG-ONLY (hermes-axiom-agent)' in hook(ctx, 'pre_llm_call')()['context']
     ctx.active.add('hermes-standing')
     assert ctx.commands['doctrine']('').endswith('2 of 9 enforced on this install')
-    assert 'ENFORCED (standing)' in ctx.hooks['pre_llm_call']()['context']
+    assert 'ENFORCED (standing)' in hook(ctx, 'pre_llm_call')()['context']
     ctx.active.clear()
     assert ctx.commands['doctrine']('').endswith('0 of 9 enforced on this install')

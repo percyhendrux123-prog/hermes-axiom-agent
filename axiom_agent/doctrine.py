@@ -52,19 +52,28 @@ def load_doctrine() -> Doctrine:
     return Doctrine(text, axiom, tuple(articles))
 
 
-FOOTER = 'This plugin enforces nothing itself; ENFORCED means an enforcer is loaded and enabled, not verified coverage.'
+SELF = 'hermes-axiom-agent'
+FOOTER = 'ENFORCED = enforcer on (I, II, IX: this plugin, enforce mode); not verified coverage.'
 COMPACT_CAP = 1800
 FULL_CAP = 4000
 
 
-def article_state(article: Article, active: set[str]) -> str:
-    names = [name for name in article.enforcers if name in active]
-    return f"ENFORCED ({', '.join(names)})" if names else 'ADVISED'
+def article_state(article: Article, active: set[str], builtin: str | None = None) -> str:
+    """ENFORCED (names) / LOG-ONLY (this plugin) / ADVISED. ``builtin`` is this plugin's own
+    enforcement mode for the articles it enforces itself; other plugins come from ``active``."""
+    names = [name for name in article.enforcers if name in active and name != SELF]
+    if SELF in article.enforcers and builtin == 'enforce':
+        names.insert(0, SELF)
+    if names:
+        return f"ENFORCED ({', '.join(names)})"
+    if SELF in article.enforcers and builtin == 'log':
+        return f'LOG-ONLY ({SELF})'
+    return 'ADVISED'
 
 
-def compact_context(doctrine: Doctrine, active: set[str]) -> str:
+def compact_context(doctrine: Doctrine, active: set[str], builtin: str | None = None) -> str:
     lines = [doctrine.axiom]
     for article in doctrine.articles:
-        lines.extend((f'{article.heading}: {article.excerpt}', article_state(article, active)))
+        lines.extend((f'{article.heading}: {article.excerpt}', article_state(article, active, builtin)))
     lines.append(FOOTER)
     return '\n'.join(lines)

@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_context_caps_and_article_parity_for_every_runtime_combination(tmp_path):
     doctrine = load_doctrine()
-    enforcers = sorted({name for article in doctrine.articles for name in article.enforcers})
+    # This plugin's own articles follow its enforcement mode, not a runtime plugin probe.
+    enforcers = sorted({name for article in doctrine.articles for name in article.enforcers} - {'hermes-axiom-agent'})
     for flags in product((False, True), repeat=len(enforcers)):
         active = {name for name, enabled in zip(enforcers, flags) if enabled}
         for form, cap in (('compact', 1800), ('full', 4000)):
@@ -52,10 +53,26 @@ def test_catalog_is_a_draft_with_only_the_registered_capabilities():
     assert entry['sha'] == 'TBD' or re.fullmatch('[0-9a-f]{40}', entry['sha'])
     assert entry['maintainer'] == 'percyhendrux123-prog'
     assert entry['name'] == manifest['name']
-    assert entry['version'] == manifest['version'] == '0.1.0'
-    assert 'enforces nothing itself' in entry['description'].lower()
-    assert entry['capabilities'] == {'provides_tools': [], 'provides_hooks': ['pre_llm_call'],
+    assert entry['version'] == manifest['version'] == '0.2.0'
+    assert 'enforces articles i, ii and ix' in entry['description'].lower()
+    assert 'log-only by default' in entry['description'].lower()
+    assert entry['capabilities'] == {'provides_tools': [], 'provides_hooks': manifest['provides_hooks'],
                                      'provides_middleware': [], 'requires_env': []}
+
+
+def test_enforcers_are_stdlib_only_and_never_reach_the_network_or_a_shell():
+    allowed = {'collections', 'dataclasses', 'datetime', 'fcntl', 'fnmatch', 'hashlib', 'json', 'math',
+               'os', 'pathlib', 're', 'stat', 'threading', 'typing', 'uuid'}
+    for path in sorted((ROOT / 'axiom_agent' / 'enforce').glob('*.py')):
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                assert all(name.name in allowed for name in node.names), path.name
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                assert node.module in allowed, (path.name, node.module)
+            elif isinstance(node, ast.Call):
+                name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, 'id', '')
+                assert name not in {'system', 'popen', 'eval', 'exec', 'urlopen', 'register_tool'}, path.name
 
 
 def test_manifest_declares_no_python_dependencies():
@@ -73,6 +90,9 @@ def test_readme_sample_is_the_real_zero_enforcer_report(tmp_path):
     class Context:
         def has_plugin(self, name):
             return False
+
+        def get_config(self, key, default=None):
+            return default
     sample = re.search(r'```text\n(.+?)\n```', (ROOT / 'README.md').read_text(encoding='utf-8'), re.S)[1]
     assert sample == DoctrineService(Context(), lambda: tmp_path).command('')
 

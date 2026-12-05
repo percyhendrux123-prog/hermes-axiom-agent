@@ -17,6 +17,9 @@ class Context:
     def has_plugin(self, name):
         return False
 
+    def get_config(self, key, default=None):
+        return default
+
 
 def manifest_dir(home, name='sample'):
     folder = home / 'plugins' / name
