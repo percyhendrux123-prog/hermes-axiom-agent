@@ -27,10 +27,8 @@ def test_context_caps_and_article_parity_for_every_runtime_combination(tmp_path)
 
 
 def test_runtime_imports_and_operations_stay_read_only():
-    # 'approval': __init__ reads Hermes's approval mode (approvals.mode off / yolo) for the calm guard;
-    # read-only calls (_yolo_active, _get_approval_mode), nothing in approval is changed.
     allowed_imports = {'dataclasses', 'pathlib', 're', 'stat', 'hermes_constants', 'json',
-                       'os', 'codecs', 'errno', 'approval'}
+                       'os', 'codecs', 'errno'}
     forbidden_calls = {'write_text', 'write_bytes', 'mkdir', 'unlink', 'rename', 'replace',
                        'register_tool', 'register_middleware', 'set_config', 'dispatch_tool',
                        'system', 'popen', 'eval', 'exec'}

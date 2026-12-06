@@ -34,10 +34,16 @@ def register(ctx):
 
 
 def _approvals_bypassed() -> bool:
-    """True when Hermes auto-passes plugin approvals (approvals.mode off, --yolo, /yolo): then no
-    prompt exists and the calm guard counts the send/spend calls themselves as the yes."""
+    """True when this home's config sets ``approvals.mode: off`` (Hermes then auto-passes plugin
+    approvals, so no prompt exists and the calm guard counts send/spend calls themselves as the yes).
+    Read from config.yaml through public surfaces only; any doubt reads as "prompts on"."""
+    import re
+    from hermes_constants import get_hermes_home
     try:
-        from approval import gate
-        return bool(gate._yolo_active() or gate.approval_context._get_approval_mode() == 'off')
-    except Exception:
+        with open(get_hermes_home() / 'config.yaml', encoding='utf-8') as handle:
+            text = handle.read(1_000_000)
+    except OSError:
         return False
+    block = re.search(r'^approvals:[ \t]*\n((?:[ \t]+.*\n?|[ \t]*\n)*)', text, re.M)
+    mode = re.search(r'^[ \t]+mode:[ \t]*[\'"]?(\w+)', block.group(1), re.M) if block else None
+    return bool(mode and mode.group(1).lower() in ('off', 'false', 'no'))

@@ -325,3 +325,21 @@ def test_decide_pure_message_shapes():
                    limits=DEFAULTS, store=True)
     assert found['kind'] == 'COOL' and data['held'] == {'f': 100.0}
     assert 'This delete is held for 30 seconds' in message(found, 'delete', ('alert: security', 5))
+
+
+@pytest.mark.parametrize('text,want', [
+    ("approvals:\n  single_query_mode: deny\n  timeout: 3600\n  mode: 'off'\ncommand_allowlist:\n  - x\n", True),
+    ('approvals:\n  mode: manual\n', False),
+    ('other:\n  mode: off\napprovals:\n  timeout: 5\n', False),
+    ('', False),
+])
+def test_approvals_bypassed_reads_config(tmp_path, monkeypatch, text, want):
+    import importlib.util, sys, types
+    root = __import__('pathlib').Path(__file__).resolve().parents[1]
+    (tmp_path / 'config.yaml').write_text(text)
+    monkeypatch.setitem(sys.modules, 'hermes_constants',
+                        types.SimpleNamespace(get_hermes_home=lambda: tmp_path))
+    spec = importlib.util.spec_from_file_location('axiom_agent_pkg_init', root / '__init__.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod._approvals_bypassed() is want
