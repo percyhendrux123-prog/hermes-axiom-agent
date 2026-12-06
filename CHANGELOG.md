@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Calm guard (A922), Article III under pressure, setting `calm: off | log | enforce` (default log). For send, spend and delete only: after 3 approvals in 5 minutes the next one waits until 60 s after the last; during an alert (front-desk escalation in client_escalation / money / inbound_person or alarm words, or a line in `<HERMES_HOME>/axiom/alerts.jsonl`, last 10 minutes) each call is held 30 s, then asked once under a per-call rule key, one at a time, so "/approve all" cannot clear several. Every pause, cooling and alert-time answer is logged (`CALM_*`). `/calm` shows the state. Numbers in `<HERMES_HOME>/axiom/calm.json`.
 - Labels rise only on evidence (H73): LOADED / TESTED (gate + named test) / ENFORCED (TESTED + a live BLOCK/HOLD on record). Advisors, nudges and recorders read LOADED at most. Replaces LOG-ONLY and the install-state ENFORCED.
 
 ## 0.2.0

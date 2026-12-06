@@ -6,7 +6,7 @@ author: Percy Keith Stewart
 license: MIT
 api_version: 1
 provides_tools: []
-provides_hooks: [pre_llm_call, pre_tool_call, post_tool_call, subagent_start, on_kanban_worker_spawned, on_session_end]
+provides_hooks: [pre_llm_call, pre_tool_call, post_tool_call, subagent_start, on_kanban_worker_spawned, on_session_end, post_approval_response]
 config_schema:
   inject:
     type: bool
@@ -22,3 +22,8 @@ config_schema:
     choices: ["off", log, enforce]
     default: log
     description: "Articles I, II and IX gates. log records what would be blocked, held or redacted and changes nothing; enforce blocks, holds and redacts; off disables them. An invalid value is treated as enforce."
+  calm:
+    type: str
+    choices: ["off", log, enforce]
+    default: log
+    description: "Calm guard (Article III under pressure): after 3 approvals in 5 minutes the next send/spend/delete waits until 60 s after the last one; during an alert (front-desk escalation or <HERMES_HOME>/axiom/alerts.jsonl, last 10 min) each send/spend/delete is held 30 s, then asked once on its own, one at a time. log records what it would do; enforce does it. Numbers in <HERMES_HOME>/axiom/calm.json. An invalid value is treated as enforce."

@@ -300,6 +300,37 @@ Session ids are stored only as a 12-character hash prefix.
   through Hermes's real hook dispatch in a fresh process; see
   `tests/hermes_runtime_check.py`.
 
+## Calm guard: approvals under pressure
+
+Attackers raise an alarm first, then queue approvals while the person is tapping fast, then flood
+them so "approve all" looks like the way out. The calm guard watches send, spend and delete only.
+
+- **Rate limit.** After 3 approvals in 5 minutes, the next send/spend/delete waits until 60 seconds
+  after the last one, with a plain "slow down" notice. Nothing is dropped; the agent retries.
+- **Cooling during an alert.** An alert is a front-desk escalation in `client_escalation`, `money`
+  or `inbound_person`, alarm words (security, fraud, urgent...) in a non-routine escalation, or a
+  line `{"ts_epoch": ..., "kind": "..."}` in `<HERMES_HOME>/axiom/alerts.jsonl`, in the last 10
+  minutes. The first attempt at each send/spend/delete is held 30 seconds. A retry after that goes
+  to the owner as one prompt with the alert warning, under a per-call rule key, so "always" or
+  "session" covers that call only.
+- **One at a time.** During an alert only one send/spend/delete may wait for the owner, so
+  "/approve all" can never clear several together.
+- **Logged.** Every pause, cooling, hold and alert-time answer goes to `refusals.jsonl` /
+  `ledger.jsonl` (rules `CALM_*`), with an argument hash, never the arguments.
+- **The gate's words, not the attacker's.** The notice names the alert's category only; alert text
+  is never echoed.
+- **Approvals off.** When Hermes approvals are bypassed (`approvals.mode: off`, yolo), no prompt
+  exists: send/spend calls count as the yes for the rate limit, and the 30-second hold is the
+  cooling step.
+
+Setting `calm: off | log | enforce` (default `log`: decisions are logged as `WOULD_*`, nothing is
+held). Numbers live in `<HERMES_HOME>/axiom/calm.json` (`rate_max`, `rate_window`, `rate_pause`,
+`alert_window`, `cool_seconds`, `release_window`, `slot_ttl`). `/calm` shows alert state, recent
+approvals and calls cooling. Limits: Hermes approval hooks are observers, so the guard acts in
+`pre_tool_call`; it cannot tell a "/approve all" answer from a single one, which is why it keeps
+one consequential approval pending at a time instead. Typed release words are not built; the
+deliberate step is the 30-second wait plus the single prompt.
+
 ## What it will not do
 
 - Make network, subprocess or model calls, or start background work.
