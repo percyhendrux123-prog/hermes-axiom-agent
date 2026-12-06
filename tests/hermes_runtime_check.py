@@ -29,7 +29,7 @@ def main() -> int:
     isolation = os.environ.get('AXIOM_CHECK_ISOLATION', 'off')
     (home / 'config.yaml').write_text(
         f'plugins:\n  isolation: {isolation}\n  enabled:\n    - hermes-axiom-agent\n  entries:\n'
-        '    hermes-axiom-agent:\n      settings:\n        enforcement: enforce\n        inject: false\n',
+        '    hermes-axiom-agent:\n      settings:\n        enforcement: enforce\n        calm: enforce\n        inject: false\n',
         encoding='utf-8')
     os.environ.pop('HERMES_KANBAN_TASK', None)
 
@@ -74,8 +74,28 @@ def main() -> int:
     action, _, _ = directive('read_file', {'path': '/tmp/x'}, session_id='child-1', turn_id='c-t1')
     checks.append(('I subagent read in scope -> allowed', action is None))
 
+    # Calm guard (A922): a fresh alert holds a send for cooling; three yeses pause the next delete.
+    import time
+    time.sleep(5.2)                                   # the alert feed caches its answer for 5 s
+    with open(home / 'axiom' / 'alerts.jsonl', 'a', encoding='utf-8') as handle:
+        handle.write(json.dumps({'ts_epoch': time.time() - 30, 'kind': 'drill'}) + '\n')
+    action, message, _ = directive('send_message', {'target': 'sms:+15550100', 'text': 'hi'},
+                                   session_id='owner-2', turn_id='o1', tool_call_id='k1')
+    checks.append(('calm: send during an alert -> held for cooling',
+                   action == 'block' and (message or '').startswith('COOLING') and 'drill' in message))
+    for _ in range(3):
+        invoke_hook('post_approval_response', command='x', description='x', pattern_key='plugin_rule:x',
+                    pattern_keys=['plugin_rule:x'], session_key='s', surface='gateway', choice='once',
+                    decided_by='user')
+    action, message, _ = directive('terminal', {'command': 'rm -rf /tmp/fake-dir'}, session_id='owner-2',
+                                   turn_id='o1', tool_call_id='k2')
+    checks.append(('calm: fourth approval in 5 min -> slow down',
+                   action == 'block' and (message or '').startswith('SLOW DOWN')))
+
     refusals = (home / 'axiom' / 'refusals.jsonl').read_text(encoding='utf-8')
     checks.append(('records hold no raw secret', fake_key not in refusals and 'owner-1' not in refusals))
+    checks.append(('calm: holds logged without arguments',
+                   'CALM_ALERT_COOL' in refusals and 'CALM_RATE' in refusals and '+15550100' not in refusals))
     print(json.dumps({'home': str(home)}))
     failed = 0
     for name, ok in checks:
