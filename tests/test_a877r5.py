@@ -94,6 +94,35 @@ def test_stored_layer_with_whitespace_is_rejected():
         ScopeManifest.from_json(data)
 
 
+# ---- A877r7 F3: every non-printable code point is refused, fresh and stored --------------
+
+_NON_PRINTABLE = ['\u0080', '\u0085', '\u009f', '\u200b', '\u200e', '\u202e', '\u2028', '\u2029',
+                  '\ufeff', '\u3000', '\ue000', '\U000e0001']
+
+
+@pytest.mark.parametrize('ch', _NON_PRINTABLE)
+def test_unicode_control_or_format_in_fresh_scope_is_config_error(ch):
+    for entry in (f'write{ch}file', f'{ch}read_file', f'read_file{ch}'):
+        with pytest.raises(ConfigError):
+            ScopeManifest.from_spec({'allowed_tools': ['read_file', entry]}, 'profile #1')
+
+
+@pytest.mark.parametrize('ch', _NON_PRINTABLE)
+def test_unicode_control_or_format_in_stored_layer_is_rejected(ch):
+    data = ScopeManifest.from_spec({'allowed_tools': ['read_file']}, 'kanban_worker').to_json()
+    data['label'] = 'kanban_worker'
+    ScopeManifest.from_json(data)                # control: canonical record loads
+    data['layers'] = [[f'read{ch}file']]
+    with pytest.raises(ConfigError):
+        ScopeManifest.from_json(data)
+
+
+def test_printable_non_ascii_name_is_still_accepted():
+    # Positive control: the rule targets non-printable code points, not non-ASCII names.
+    scope = ScopeManifest.from_spec({'allowed_tools': ['read_file', 'mcp__caf\u00e9__*']}, 'profile #1')
+    assert scope.allows_tool('mcp__caf\u00e9__read')
+
+
 # ---- runner: a nonzero subprocess exit fails the run even if the log looks green ----------
 
 def _stub_bin(tmp_path, hermes_rc):
