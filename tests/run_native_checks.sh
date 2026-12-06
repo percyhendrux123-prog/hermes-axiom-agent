@@ -25,25 +25,31 @@ for spec in owner:enforce worker:enforce contention:enforce contention:log; do
   for iso in off host; do
     home=$(mktemp -d -t axiomtmp)
     log="$OUT/native-$part-$mode-$iso.txt"
-    {
-      echo "== part=$part mode=$mode isolation=$iso home=$home candidate=$HEAD_SHA dirty_files=$DIRTY"
-      env -u HERMES_KANBAN_TASK -u HERMES_KANBAN_WORKSPACE -u HERMES_KANBAN_DB \
-        HERMES_HOME="$home" AXIOM_CHECK_ISOLATION="$iso" AXIOM_CHECK_PART="$part" AXIOM_CHECK_MODE="$mode" AXIOM_CHECK_STAGE=setup \
-        python3 tests/hermes_runtime_check.py &&
+    # Exit codes are taken from the shell, never from log text (A877r5 runner finding): a child
+    # that prints "exit=0" or a passing summary and then exits nonzero still fails the run.
+    echo "== part=$part mode=$mode isolation=$iso home=$home candidate=$HEAD_SHA dirty_files=$DIRTY" > "$log"
+    env -u HERMES_KANBAN_TASK -u HERMES_KANBAN_WORKSPACE -u HERMES_KANBAN_DB \
+      HERMES_HOME="$home" AXIOM_CHECK_ISOLATION="$iso" AXIOM_CHECK_PART="$part" AXIOM_CHECK_MODE="$mode" AXIOM_CHECK_STAGE=setup \
+      python3 tests/hermes_runtime_check.py >> "$log" 2>&1
+    setup_rc=$?
+    run_rc=skipped
+    if [ "$setup_rc" -eq 0 ]; then
       echo "exec(open('tests/hermes_runtime_check.py').read())" |
         env -u HERMES_KANBAN_TASK -u HERMES_KANBAN_WORKSPACE -u HERMES_KANBAN_DB \
-        HERMES_HOME="$home" AXIOM_CHECK_ISOLATION="$iso" AXIOM_CHECK_PART="$part" hermes --run-module code
-      echo "exit=$?"
-    } > "$log" 2>&1
+        HERMES_HOME="$home" AXIOM_CHECK_ISOLATION="$iso" AXIOM_CHECK_PART="$part" hermes --run-module code >> "$log" 2>&1
+      run_rc=$?
+    fi
+    echo "runner: setup_rc=$setup_rc run_rc=$run_rc" >> "$log"
     runs=$((runs + 1))
     want=$(expected "$part")
     passes=$(grep -c '^PASS ' "$log")
-    grep -E '^(PASS|FAIL|exit=)' "$log" | sed "s/^/[$part\/$mode\/$iso] /"
+    grep -E '^(PASS|FAIL|runner:)' "$log" | sed "s/^/[$part\/$mode\/$iso] /"
     verdict=ok
-    grep -q '^exit=0$' "$log" || verdict="nonzero exit"
-    grep -q '^FAIL' "$log" && verdict="FAIL lines"
-    grep -q "^$want/$want passed$" "$log" || verdict="summary is not $want/$want passed"
     [ "$passes" -eq "$want" ] || verdict="$passes PASS lines, expected $want"
+    grep -q "^$want/$want passed$" "$log" || verdict="summary is not $want/$want passed"
+    grep -q '^FAIL' "$log" && verdict="FAIL lines"
+    [ "$run_rc" = 0 ] || verdict="run exit $run_rc"
+    [ "$setup_rc" -eq 0 ] || verdict="setup exit $setup_rc"
     echo "[$part/$mode/$iso] run verdict: $verdict" | tee -a "$log"
     [ "$verdict" = ok ] || fail=1
     rm -rf "$home"

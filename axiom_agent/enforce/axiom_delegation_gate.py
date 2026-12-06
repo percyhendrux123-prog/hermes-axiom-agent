@@ -44,6 +44,7 @@ DEFAULTS = {
     'kanban_worker': {'allowed_tools': SCOPED_TOOLS, 'max_standing_level': 'L1', 'can_send_external': False,
                       'max_tool_calls': 25},
 }
+_CANONICAL_RX = re.compile(r'[^\s\x00-\x1f\x7f]+')
 _KEYS = {'allowed_tools', 'max_standing_level', 'can_send_external', 'max_tool_calls', 'allow_execution'}
 # Tools that run programs or control processes. A scope may list them (by name or by a pattern that
 # matches them, such as ``*``) only with an explicit ``"allow_execution": true`` (A877r3 F2).
@@ -91,11 +92,16 @@ class ScopeManifest:
         external = spec.get('can_send_external', False)
         calls = spec.get('max_tool_calls', 25)
         if (not isinstance(tools, list) or not tools
-                or not all(isinstance(t, str) and t.strip() for t in tools)):
+                or not all(isinstance(t, str) and t for t in tools)):
             raise ConfigError(f'{label}: allowed_tools must be a non-empty list of names/patterns')
+        # Canonical literals only (A877r5 F3): a padded or whitespace-bearing entry is refused, never
+        # trimmed, so the stored key is exactly the key the owner wrote and the host registers.
+        if not all(_CANONICAL_RX.fullmatch(t) for t in tools):
+            raise ConfigError(f'{label}: allowed_tools entries must not contain whitespace or control '
+                              'characters')
         if not isinstance(execution, bool):
             raise ConfigError(f'{label}: allow_execution must be true or false')
-        if reaches_execution([t.strip() for t in tools]) and not execution:
+        if reaches_execution(list(tools)) and not execution:
             raise ConfigError(f'{label}: allowed_tools reaches command execution; set allow_execution: true '
                               'to opt in')
         if level not in LEVELS:
@@ -104,7 +110,7 @@ class ScopeManifest:
             raise ConfigError(f'{label}: can_send_external must be true or false')
         if not isinstance(calls, int) or isinstance(calls, bool) or calls < 0:
             raise ConfigError(f'{label}: max_tool_calls must be a non-negative integer')
-        return cls((tuple(t.strip() for t in tools),), LEVELS[level], external, calls, label, execution)
+        return cls((tuple(tools),), LEVELS[level], external, calls, label, execution)
 
     def narrow(self, child: 'ScopeManifest', label: str) -> 'ScopeManifest':
         """The child's effective scope: never broader than self on any axis."""
@@ -144,7 +150,7 @@ class ScopeManifest:
         external, calls, label = data['can_send_external'], data['max_tool_calls'], data['label']
         if (not isinstance(layers, list) or not layers
                 or not all(isinstance(layer, list) and layer for layer in layers)
-                or not all(isinstance(p, str) and p and p == p.strip() for layer in layers for p in layer)
+                or not all(isinstance(p, str) and _CANONICAL_RX.fullmatch(p) for layer in layers for p in layer)
                 or level not in LEVELS or not isinstance(external, bool) or not isinstance(calls, int)
                 or isinstance(calls, bool) or calls < 0 or not isinstance(label, str)
                 or not LABEL_RX.fullmatch(label) or label == 'owner'):

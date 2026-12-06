@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 
 MODES = ('off', 'log', 'enforce')
 DEFAULT_MODE = 'log'
@@ -141,6 +142,18 @@ class AuditWriter:
         self._pid = os.getpid()
         self.dropped = 0
         self.failed = 0
+        # A877r5 F7: a fork can land while another thread holds ``_start``; the child would then
+        # wait forever on a lock no thread of its own will release. Rebuild lock, queue and thread
+        # in the child right after fork (weak reference, so test instances can still be freed).
+        if hasattr(os, 'register_at_fork'):
+            ref = weakref.WeakMethod(self._after_fork)
+            os.register_at_fork(after_in_child=lambda: (ref() or (lambda: None))())
+
+    def _after_fork(self) -> None:
+        self._start = threading.Lock()
+        self._queue = queue.Queue(maxsize=self._queue.maxsize)
+        self._thread = None
+        self._pid = os.getpid()
 
     def submit(self, path, record: dict) -> bool:
         self._ensure()
@@ -155,11 +168,9 @@ class AuditWriter:
         thread = self._thread
         if thread is not None and thread.is_alive() and self._pid == os.getpid():
             return
+        if self._pid != os.getpid():              # forked child without the at-fork hook
+            self._after_fork()                    # never touch the parent's (maybe held) lock
         with self._start:
-            if self._pid != os.getpid():          # forked child: the parent's thread is not ours
-                self._queue = queue.Queue(maxsize=self._queue.maxsize)
-                self._pid = os.getpid()
-                self._thread = None
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._run, name='axiom-audit', daemon=True)
                 self._thread.start()
