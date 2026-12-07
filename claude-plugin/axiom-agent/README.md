@@ -91,3 +91,11 @@ Run `claude plugin uninstall axiom-agent` and, if you added the marketplace, `cl
 I designed it, set the rules for what it may do, and tested it on my own system. AI agents wrote the files under my spec and review. I read Python; I don't claim to write it by hand.
 
 Percy Keith, Deploy Axiom. MIT license. The doctrine text is dedicated to the public domain under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/), as in the Hermes repository.
+
+## Grok Build (Terminal UI)
+
+**On Grok:** Doctrine is advisory only. `doctrine-status` uses `grok inspect --json` for read-only discovery and never infers enforcement from a listed plugin.
+
+No Claude hooks. Doctrine text and Grok-specific status skill.
+
+Use `grok inspect --json` with the plugin root to verify discovery and trust before relying on this port.

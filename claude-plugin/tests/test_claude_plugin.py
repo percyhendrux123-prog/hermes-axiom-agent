@@ -88,10 +88,17 @@ class SkillsOnlyTests(unittest.TestCase):
             ".claude-plugin", ".claude-plugin/plugin.json", ".claude-plugin/icon.png",
             "LICENSE", "README.md", "skills", "skills/doctrine", "skills/doctrine/SKILL.md",
             "skills/doctrine-status", "skills/doctrine-status/SKILL.md",
+            ".grok-plugin", ".grok-plugin/plugin.json", "hooks", "hooks/grok.json",
+            "grok-skills", "grok-skills/doctrine", "grok-skills/doctrine/SKILL.md",
+            "grok-skills/doctrine-status", "grok-skills/doctrine-status/SKILL.md",
         }
         self.assertEqual(set(found) - allowed, set())
-        for forbidden in ("hooks", "scripts", "mods", ".mcp.json", "commands", "agents"):
+        for forbidden in ("hooks/hooks.json", "scripts", "mods", ".mcp.json", "commands", "agents"):
             self.assertNotIn(forbidden, found)
+        native = json.loads(slurp(os.path.join(PLUGIN, ".grok-plugin/plugin.json")))
+        self.assertEqual(native["hooks"], "./hooks/grok.json")
+        self.assertEqual(json.loads(slurp(os.path.join(PLUGIN, native["hooks"]))), {"hooks": {}})
+        self.assertEqual(set(native) & {"hooks", "mcpServers", "lspServers", "commands", "agents"}, {"hooks"})
 
     def test_skill_frontmatter_uses_only_portable_fields(self):
         portable = {"name", "description", "license", "compatibility", "metadata", "allowed-tools",
