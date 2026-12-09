@@ -1,0 +1,13 @@
+{
+  "name": "axiom-agent",
+  "description": "Axiom Doctrine and read-only Grok inventory guidance. No enforcement.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Deploy Axiom"
+  },
+  "homepage": "https://github.com/percyhendrux123-prog/hermes-axiom-agent",
+  "repository": "https://github.com/percyhendrux123-prog/hermes-axiom-agent",
+  "license": "MIT",
+  "hooks": "./hooks/grok.json",
+  "skills": "./grok-skills"
+}

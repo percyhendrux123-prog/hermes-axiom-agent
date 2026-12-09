@@ -1,5 +1,7 @@
 # Axiom Agent
 
+> **Part of the seat**, a collection of Hermes plugins that work together: watch, decide, act, prove, hand off. This one covers **rules**: it names the rules and shows which are enforced. [See the whole collection](https://github.com/percyhendrux123-prog#the-seat-a-collection-of-hermes-plugins).
+
 Adds the nine-article Axiom Doctrine to each Hermes model turn, reports which
 articles have a loaded, enabled enforcer, and enforces three articles itself:
 
@@ -357,6 +359,15 @@ admitted, install it from its repository instead, for example
 `hermes plugins install percyhendrux123-prog/hermes-standing`.
 
 Enable a plugin explicitly after installing it. This package never does so.
+
+## Also for Claude Code
+
+The doctrine also ships as a skills-only Claude Code plugin in [`claude-plugin/axiom-agent`](claude-plugin/axiom-agent). Two skills carry the same doctrine text and report which articles have an enabled enforcer plugin. It has no hooks, scripts or servers, and it enforces nothing. It does not inject the doctrine on every turn the way the Hermes plugin does; the plugin README lists these gaps. It is separate from the Hermes plugin above and needs neither Hermes nor Python.
+
+```sh
+claude plugin marketplace add percyhendrux123-prog/hermes-axiom-agent
+claude plugin install axiom-agent@deploy-axiom-agent
+```
 
 ## Contributor path
 
