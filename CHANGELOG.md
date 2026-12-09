@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Per-article flip (H86), setting `enforce_articles: [IX]` (any of I, II, IX). While `enforcement` is `log`, listed articles enforce and the rest keep logging; `/doctrine` labels follow. Unknown entries are ignored; the list can only make a gate stricter.
+- Article IX matches real secret shapes (H86): the secret word must be an assigned key (`key = v`, `KEY=v`, `"key": "v"`, `X-Api-Key: v`); bare `auth` dropped; paths, URLs, owner/repo slugs, dotted code names, CONSTANT_NAMES and file names are not secrets; Bearer needs a random-looking token (no `XXXX` placeholders); card numbers inside id paths or hex runs are ignored. 7-day replay: 34 false hits to 0.
 - Calm guard (A922), Article III under pressure, setting `calm: off | log | enforce` (default log). For send, spend and delete only: after 3 approvals in 5 minutes the next one waits until 60 s after the last; during an alert (front-desk escalation in client_escalation / money / inbound_person or alarm words, or a line in `<HERMES_HOME>/axiom/alerts.jsonl`, last 10 minutes) each call is held 30 s, then asked once under a per-call rule key, one at a time, so "/approve all" cannot clear several. Every pause, cooling and alert-time answer is logged (`CALM_*`). `/calm` shows the state. Numbers in `<HERMES_HOME>/axiom/calm.json`.
 - Labels rise only on evidence (H73): LOADED / TESTED (gate + named test) / ENFORCED (TESTED + a live BLOCK/HOLD on record). Advisors, nudges and recorders read LOADED at most. Replaces LOG-ONLY and the install-state ENFORCED.
 

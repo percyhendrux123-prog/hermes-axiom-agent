@@ -1,7 +1,7 @@
 """The read-only /doctrine command and context callback."""
 from .context import build_context, owner_additions
 from .doctrine import FOOTER, article_state, live_refusals, load_doctrine
-from .enforce.common import resolve_mode
+from .enforce.common import any_enforce, builtin_modes
 from .state import read_states
 
 
@@ -25,7 +25,7 @@ class DoctrineService:
         home = self.home()
         states = read_states(self.ctx, home)
         active = {name for name, state in states.items() if state.enabled is True}
-        return {'context': build_context(self.doctrine, active, home, form, resolve_mode(self.ctx))}
+        return {'context': build_context(self.doctrine, active, home, form, builtin_modes(self.ctx))}
 
     def command(self, raw='', **kwargs) -> str:
         if not isinstance(raw, str):
@@ -46,15 +46,15 @@ class DoctrineService:
         active = {name for name, state in states.items() if state.enabled is True}
         if args == ['status']:
             rows = ['No. | Article | Enforcer(s) | State']
-            builtin = resolve_mode(self.ctx)
-            refused = live_refusals(self.home()) if builtin == 'enforce' else set()
+            builtin = builtin_modes(self.ctx)
+            refused = live_refusals(self.home()) if any_enforce(builtin) else set()
             counts = dict.fromkeys(('ENFORCED', 'TESTED', 'LOADED', 'ADVISED'), 0)
             for article in self.doctrine.articles:
                 names = ', '.join(article.enforcers) or 'none (doctrine only)'
                 state = article_state(article, active, builtin, refused)
                 counts[state.split(' ', 1)[0]] += 1
                 rows.append(f'{article.number} | {article.title} | {names} | {state}')
-            if builtin != 'enforce':
+            if not any_enforce(builtin):
                 proof = 'refusal log not read (gate not in enforce mode)'
             elif refused is None:
                 proof = 'refusal log unreadable: no refusal evidence available'

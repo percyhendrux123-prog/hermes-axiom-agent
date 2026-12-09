@@ -190,6 +190,9 @@ returns nothing, so no call is changed. `enforce` blocks, holds and redacts.
 manifest, an unexpected exception) blocks the call and is recorded: the gates
 fail closed. In `log`, the same error is recorded and the call proceeds.
 
+To enforce one article while the others keep logging, list it in `enforce_articles`
+(for example `[IX]`); it applies only while `enforcement` is `log`.
+
 ### Article I: delegation scope
 
 Every subagent and kanban worker carries a `ScopeManifest`: `allowed_tools`

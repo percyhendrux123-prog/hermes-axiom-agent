@@ -13,7 +13,7 @@ import time
 import uuid
 
 from .common import (CONFIG_CAP, LEDGER, MANIFESTS, PROTECTED, REFUSALS, SCOPES, STANDING, ConfigError,
-                     append_jsonl, inner_calls, is_network_egress, mode_is_valid, norm_tool, now_utc,
+                     append_jsonl, article_mode, enforced_articles, inner_calls, is_network_egress, mode_is_valid, norm_tool, now_utc,
                      read_capped, resolve_mode, sha256, short_id, state_dir, tool_base, write_json_atomic)
 from .axiom_delegation_gate import (DEFAULTS, ScopeManifest, check_call, check_delegation,
                                     child_manifest_for_card, load_scopes, load_worker_manifest,
@@ -236,7 +236,8 @@ class Enforcer:
             results = self._judge(tool, args, manifest, calls_made, sid, turn_id, protected)
             for inner_tool, inner_args in inner_calls(tool, args):
                 results += self._judge(inner_tool, inner_args, manifest, calls_made, sid, turn_id, protected)
-            return self._decide(mode, state, results, tool, actor, sid, tool_call_id)
+            return self._decide(mode, state, results, tool, actor, sid, tool_call_id,
+                                enforced_articles(self.ctx) if mode == 'log' else frozenset())
         except Exception as exc:
             detail = f'{type(exc).__name__}: {exc}' if isinstance(exc, ConfigError) else type(exc).__name__
             fields = {'article': '-', 'verdict': 'ERROR', 'rule': 'GATE_ERROR', 'detail': detail,
@@ -250,8 +251,11 @@ class Enforcer:
                         'message': f'BLOCKED (Axiom gate, fail closed) · STOP: {detail}. {FIX_HINT}'}
             return None
 
-    def _decide(self, mode, state, results, tool, actor, sid, tool_call_id):
+    def _decide(self, mode, state, results, tool, actor, sid, tool_call_id, flipped=frozenset()):
+        """``flipped``: articles enforced one at a time while the global mode is log (H86)."""
         session = short_id(sid)
+        global_mode = mode
+        art_mode = lambda art: 'enforce' if global_mode == 'enforce' or art in flipped else global_mode  # noqa: E731
         for item in results:
             if item['kind'] == 'TAINT':
                 self._record(state, LEDGER, article='II', verdict='TAINT', signal='WHISPER', rule=item['rule'],
@@ -259,18 +263,25 @@ class Enforcer:
                              tainted_by_untrusted_input=True)
         blocks = [r for r in results if r['kind'] == 'BLOCK']
         holds = [r for r in results if r['kind'] == 'HOLD']
-        enforce = mode == 'enforce'
+        enforcing = []
         for item in blocks:
+            mode = art_mode(item['article'])
+            enforce = mode == 'enforce'
             self._record(state, REFUSALS, article=item['article'], verdict='BLOCK' if enforce else 'WOULD_BLOCK',
                          signal='STOP', rule=item['rule'], tool=tool, actor=actor, session=session, mode=mode,
                          **({'snippet_sha256': item['digests']} if 'digests' in item else {}))
             if enforce and item['article'] == 'I' and actor != 'owner':
                 self._bump_standing(state, actor, item['rule'])
-        if blocks:
-            return {'action': 'block', 'message': ' '.join(dict.fromkeys(b['message'] for b in blocks))} \
-                if enforce else None
+            if enforce:
+                enforcing.append(item)
+        if enforcing:
+            return {'action': 'block', 'message': ' '.join(dict.fromkeys(b['message'] for b in enforcing))}
+        if blocks and not flipped:
+            return None  # all-log (or enforce handled above): unchanged pre-H86 behaviour
         if holds:
             item = holds[0]
+            mode = art_mode('II')
+            enforce = mode == 'enforce'
             self._record(state, REFUSALS, article='II', verdict='HOLD' if enforce else 'WOULD_HOLD',
                          signal='CAUTION', rule=item['rule'], tool=tool, actor=actor, session=session,
                          sources=item['sources'], mode=mode, status='HELD_FOR_OWNER_APPROVAL')
@@ -283,7 +294,7 @@ class Enforcer:
     # ------------------------------------------------------------------ Article IX redaction
     def redactor(self, tool_name='', args=None, session_id='', **_):
         """pre_tool_call: inline redaction of internal log and handoff writes (CAUTION)."""
-        mode = self.mode()
+        mode = article_mode(self.ctx, 'IX')
         if mode == 'off':
             return None
         tool = norm_tool(tool_name)

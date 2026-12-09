@@ -55,3 +55,67 @@ def test_replay_false_positive_shapes_are_clean(text):
 ])
 def test_true_positives_still_found(text, rule):
     assert rule in rules(text)
+
+
+# ---- per-article flip: enforce IX alone while I and II stay log-only (H86 gate 6) -----------------
+import json  # noqa: E402
+
+from axiom_agent.enforce import common  # noqa: E402
+from axiom_agent.enforce.runtime import Enforcer  # noqa: E402
+from axiom_agent.doctrine import article_state, load_doctrine  # noqa: E402
+
+GH = 'gh' + 'p_' + 'Z' * 36
+
+
+class Ctx:
+    def __init__(self, **settings):
+        self.settings = settings
+
+    def get_config(self, key, default=None):
+        return self.settings.get(key, default)
+
+
+def _rows(home, name):
+    p = home / 'axiom' / name
+    return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+
+def test_h86_enforce_articles_setting_parses_strictly():
+    assert common.enforced_articles(Ctx(enforce_articles=['IX'])) == frozenset({'IX'})
+    assert common.enforced_articles(Ctx(enforce_articles='ix, II')) == frozenset({'IX', 'II'})
+    assert common.enforced_articles(Ctx(enforce_articles=['X', 7, None])) == frozenset()
+    assert common.enforced_articles(Ctx(enforce_articles={'IX': 1})) == frozenset()
+    assert common.article_mode(Ctx(enforcement='log', enforce_articles=['IX']), 'IX') == 'enforce'
+    assert common.article_mode(Ctx(enforcement='log', enforce_articles=['IX']), 'II') == 'log'
+    assert common.article_mode(Ctx(enforcement='off', enforce_articles=['IX']), 'IX') == 'off'
+    assert common.builtin_modes(Ctx(enforcement='log')) == 'log'
+    assert common.builtin_modes(Ctx(enforcement='log', enforce_articles=['IX']))['IX'] == 'enforce'
+
+
+def test_h86_ix_flipped_blocks_secrets_while_taint_stays_log_only(tmp_path):
+    home = tmp_path / 'home'
+    home.mkdir()
+    e = Enforcer(Ctx(enforcement='log', enforce_articles=['IX']), lambda: home, env={})
+    blocked = e.gate('send_message', {'text': f'here {GH}'}, session_id='s', turn_id='t1', tool_call_id='c1')
+    assert blocked['action'] == 'block' and 'Article IX' in blocked['message']
+    assert _rows(home, 'refusals.jsonl')[-1]['verdict'] == 'BLOCK'
+    assert _rows(home, 'refusals.jsonl')[-1]['mode'] == 'enforce'
+    # Article II in the same install: a tainted turn's write is only recorded, never held.
+    e.gate('web_extract', {'urls': ['https://example.com']}, session_id='s', turn_id='t2')
+    assert e.gate('write_file', {'path': 'a.py', 'content': 'x'}, session_id='s', turn_id='t2') is None
+    assert _rows(home, 'refusals.jsonl')[-1]['verdict'] == 'WOULD_HOLD'
+    # IX redaction of internal records is enforced too.
+    red = e.redactor('kanban_comment', {'body': f'token {GH}'}, session_id='s')
+    assert red['action'] == 'modify' and GH not in json.dumps(red)
+    # The replay's false-positive shapes pass untouched.
+    assert e.gate('terminal', {'command': 'curl -s https://www.facebook.com/groups/4111111111111111/posts/1'},
+                  session_id='s', turn_id='t3') is None
+
+
+def test_h86_status_labels_follow_the_per_article_mode():
+    doctrine = load_doctrine()
+    modes = common.builtin_modes(Ctx(enforcement='log', enforce_articles=['IX']))
+    by_no = {a.number: a for a in doctrine.articles}
+    active = {'hermes-axiom-agent'}
+    assert 'log-only' not in article_state(by_no['IX'], active, modes, set(), tested=True)
+    assert 'log-only' in article_state(by_no['II'], active, modes, set(), tested=True)

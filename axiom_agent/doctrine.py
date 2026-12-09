@@ -114,6 +114,8 @@ def article_state(article: Article, active: set[str], builtin: str | None = None
     TESTED: this plugin's gate is in enforce mode and its named test ships with it.
     ENFORCED: TESTED plus a real BLOCK/HOLD for this article in its own refusal record.
     ADVISED: nothing is on."""
+    if isinstance(builtin, dict):  # H86: per-article modes
+        builtin = builtin.get(article.number, 'log')
     if tested is None:
         tested = GATE_TEST.is_file()
     refused = refused or set()

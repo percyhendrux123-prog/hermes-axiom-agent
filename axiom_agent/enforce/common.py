@@ -38,6 +38,42 @@ def resolve_mode(ctx) -> str:
     return value if value in MODES else 'enforce'
 
 
+GATED_ARTICLES = ('I', 'II', 'IX')
+
+
+def enforced_articles(ctx) -> frozenset:
+    """H86: articles the owner has flipped to enforce one at a time while ``enforcement`` is ``log``
+    (setting ``enforce_articles``, e.g. ``[IX]``). Unknown or malformed entries are ignored: this
+    list can only make a gate stricter, never turn one off."""
+    try:
+        value = ctx.get_config('enforce_articles', default=[])
+    except Exception:
+        return frozenset()
+    if isinstance(value, str):
+        value = [v.strip() for v in value.split(',')]
+    if not isinstance(value, (list, tuple)):
+        return frozenset()
+    return frozenset(str(v).strip().upper() for v in value if str(v).strip().upper() in GATED_ARTICLES)
+
+
+def article_mode(ctx, article: str) -> str:
+    """The effective mode for one article: the global mode, raised to enforce when the owner listed
+    the article in ``enforce_articles`` and the global mode is ``log``."""
+    mode = resolve_mode(ctx)
+    return 'enforce' if mode == 'log' and article in enforced_articles(ctx) else mode
+
+
+def builtin_modes(ctx):
+    """The global mode string, or {article: mode} when some articles are flipped individually."""
+    mode = resolve_mode(ctx)
+    flipped = enforced_articles(ctx) if mode == 'log' else frozenset()
+    return {a: ('enforce' if a in flipped else mode) for a in GATED_ARTICLES} if flipped else mode
+
+
+def any_enforce(builtin) -> bool:
+    return 'enforce' in builtin.values() if isinstance(builtin, dict) else builtin == 'enforce'
+
+
 def mode_is_valid(ctx) -> bool:
     try:
         return ctx.get_config('enforcement', default=DEFAULT_MODE) in MODES
