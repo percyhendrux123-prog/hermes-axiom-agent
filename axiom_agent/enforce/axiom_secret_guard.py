@@ -70,6 +70,7 @@ _NOT_SECRET_SHAPE = re.compile(
     r'^(?:[~./]|.*://)'                               # path or URL
     r'|^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$(?<=[a-z])'  # slug or path segments ending in a word
     r'|^[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)+$'      # module.attr.name
+    r'|^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+){2,}$'             # CONSTANT_NAME_2026
     r'|\.(?:json|txt|md|env|key|pem|py|sh|yaml|yml|toml|log|csv|cfg|ini)$')
 
 
