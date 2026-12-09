@@ -64,6 +64,27 @@ def _entropy_ok(value: str) -> bool:
     return entropy(value) >= 3.5 and not value.isdigit() and not re.fullmatch(r'[a-z_]+|[A-Z_]+', value)
 
 
+# H86: shapes that sit next to secret words but are not secrets (7-day replay: 23 of 23 hits
+# were these): file paths, URLs, owner/repo slugs, dotted code names, file names.
+_NOT_SECRET_SHAPE = re.compile(
+    r'^(?:[~./]|.*://)'                               # path or URL
+    r'|^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$(?<=[a-z])'  # slug or path segments ending in a word
+    r'|^[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)+$'      # module.attr.name
+    r'|\.(?:json|txt|md|env|key|pem|py|sh|yaml|yml|toml|log|csv|cfg|ini)$')
+
+
+def _generic_secret_ok(value: str) -> bool:
+    """A secret shape: high entropy, letters and digits mixed, not a path, slug or code name."""
+    if not _entropy_ok(value) or _NOT_SECRET_SHAPE.search(value):
+        return False
+    return bool(re.search(r'[A-Za-z]', value)) and bool(re.search(r'[0-9]', value))
+
+
+def _bearer_ok(value: str) -> bool:
+    """Real bearer tokens are random; 'XXXX...' placeholders and words are not."""
+    return entropy(value) >= 3.0 and len(set(value)) >= 8
+
+
 # (rule id, pattern, group to redact, validator on the redacted text)
 _RULES = (
     ('PRIVATE_KEY', re.compile(r'-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?'
@@ -75,13 +96,18 @@ _RULES = (
     ('AWS_ACCESS_KEY', re.compile(r'\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'), 0, None),
     ('SLACK_TOKEN', re.compile(r'\bxox[abposr]-[A-Za-z0-9-]{10,}'), 0, None),
     ('GOOGLE_API_KEY', re.compile(r'\bAIza[0-9A-Za-z_\-]{35}'), 0, None),
-    ('BEARER_TOKEN', re.compile(r'(?i)\bbearer\s+([A-Za-z0-9._~+/=\-]{20,})'), 1, None),
+    ('BEARER_TOKEN', re.compile(r'(?i)\bbearer\s+([A-Za-z0-9._~+/=\-]{20,})'), 1, _bearer_ok),
+    # H86: the secret word must be a key that is *assigned* (key = v, key: v, "key": "v",
+    # KEY=v, -H 'X-Api-Key: v'), not a word somewhere before a long value. Bare 'auth' is
+    # gone: it matched author, auth-wall and GIT_AUTHOR_EMAIL.
     ('GENERIC_SECRET', re.compile(
-        r'(?i)(?:api[_-]?key|secret|token|passw(?:or)?d|credential|private[_-]?key|auth)'
-        r'[^\n]{0,20}?[\'":=\s]\s*[\'"]?([A-Za-z0-9_\-+/=.]{25,})'), 1, _entropy_ok),
+        r'(?i)(?<![A-Za-z])[\w.-]*?(?:api[_-]?key|secret|token|passw(?:or)?d|credentials?|private[_-]?key|'
+        r'auth[_-]?(?:key|token)|access[_-]?key)[\w-]*[\'"]?[ \t]*[:=][ \t]*[\'"]?'
+        r'([A-Za-z0-9_\-+/=.]{25,})'), 1, _generic_secret_ok),
     ('SSN', re.compile(r'(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])'), 0, None),
     ('SSN', re.compile(r'(?i)\b(?:ssn|social security(?: number)?)\W{0,5}(\d{9})\b'), 1, None),
-    ('PAN', re.compile(r'(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])'), 0, _pan_ok),
+    # H86: not inside an id path or hex run (/groups/3202886589848201/, ...cdbf1796473252000).
+    ('PAN', re.compile(r'(?<![\w/=#.:-])\d(?:[ -]?\d){12,18}(?![\w/-])'), 0, _pan_ok),
     ('ROUTING_NUMBER', re.compile(r'(?i)\b(?:routing|aba|rtn)(?:\s*(?:number|no\.?|#))?\W{0,5}(\d{9})\b'),
      1, _aba_ok),
     ('ACCOUNT_NUMBER', re.compile(r'(?i)\b(?:account|acct)\s*(?:number|no\.?|#)\W{0,5}(\d{6,17})\b'), 1, None),
