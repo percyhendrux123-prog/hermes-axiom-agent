@@ -119,3 +119,29 @@ def test_h86_status_labels_follow_the_per_article_mode():
     active = {'hermes-axiom-agent'}
     assert 'log-only' not in article_state(by_no['IX'], active, modes, set(), tested=True)
     assert 'log-only' in article_state(by_no['II'], active, modes, set(), tested=True)
+
+
+def test_h86f_ix_flipped_gate_error_fails_closed_on_egress(tmp_path, monkeypatch):
+    """H86f: with enforcement=log + enforce_articles=[IX], a scanner crash on a network-egress call
+    blocks (fail closed) and records mode=enforce; non-egress calls keep log behaviour."""
+    from axiom_agent.enforce import runtime
+
+    def boom(*_a, **_k):
+        raise RuntimeError('injected')
+
+    monkeypatch.setattr(runtime, 'scan_args', boom)
+    home = tmp_path / 'home'
+    home.mkdir()
+    e = Enforcer(Ctx(enforcement='log', enforce_articles=['IX']), lambda: home, env={})
+    blocked = e.gate('send_message', {'text': 'hello'}, session_id='s', turn_id='t1', tool_call_id='c1')
+    assert blocked['action'] == 'block' and 'fail closed' in blocked['message']
+    row = _rows(home, 'refusals.jsonl')[-1]
+    assert row['rule'] == 'GATE_ERROR' and row['mode'] == 'enforce' and row['signal'] == 'STOP'
+    # Non-egress call that still errors (inject into _judge) keeps today's log-only behaviour.
+    monkeypatch.setattr(Enforcer, '_judge', lambda *a, **k: boom())
+    assert e.gate('write_file', {'path': 'a.py', 'content': 'x'}, session_id='s', turn_id='t2') is None
+    row = _rows(home, 'refusals.jsonl')[-1]
+    assert row['rule'] == 'GATE_ERROR' and row['mode'] == 'log' and row['signal'] == 'WHISPER'
+    # No article flipped: egress errors stay log-only too.
+    e2 = Enforcer(Ctx(enforcement='log'), lambda: home, env={})
+    assert e2.gate('send_message', {'text': 'hello'}, session_id='s', turn_id='t3') is None

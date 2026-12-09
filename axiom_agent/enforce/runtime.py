@@ -240,16 +240,36 @@ class Enforcer:
                                 enforced_articles(self.ctx) if mode == 'log' else frozenset())
         except Exception as exc:
             detail = f'{type(exc).__name__}: {exc}' if isinstance(exc, ConfigError) else type(exc).__name__
+            # H86f: a flipped article (enforce_articles) fails closed on its own surface. Every gated
+            # article in this hook judges network egress (IX scan), so an error there blocks.
+            fail_closed = mode == 'enforce' or (mode == 'log' and self._flipped_egress(tool, args))
+            eff_mode = 'enforce' if fail_closed else mode
             fields = {'article': '-', 'verdict': 'ERROR', 'rule': 'GATE_ERROR', 'detail': detail,
-                      'tool': tool, 'mode': mode, 'signal': 'STOP' if mode == 'enforce' else 'WHISPER'}
+                      'tool': tool, 'mode': eff_mode, 'signal': 'STOP' if fail_closed else 'WHISPER'}
             try:
                 self._record(state or state_dir(self.home()), REFUSALS, **fields)
             except Exception:
                 pass
-            if mode == 'enforce':
+            if fail_closed:
                 return {'action': 'block',
                         'message': f'BLOCKED (Axiom gate, fail closed) · STOP: {detail}. {FIX_HINT}'}
             return None
+
+    def _flipped_egress(self, tool, args):
+        """True when some article is flipped and this call (or an inner call) is network egress.
+        Any error while deciding counts as egress when an article is flipped: fail closed."""
+        try:
+            if not enforced_articles(self.ctx):
+                return False
+        except Exception:
+            return False
+        try:
+            args = args if isinstance(args, dict) else {}
+            if is_network_egress(tool, args):
+                return True
+            return any(is_network_egress(t, a if isinstance(a, dict) else {}) for t, a in inner_calls(tool, args))
+        except Exception:
+            return True
 
     def _decide(self, mode, state, results, tool, actor, sid, tool_call_id, flipped=frozenset()):
         """``flipped``: articles enforced one at a time while the global mode is log (H86)."""
