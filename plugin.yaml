@@ -2,7 +2,7 @@ name: hermes-axiom-agent
 title: Axiom Agent
 version: "0.1.0"
 description: "Adds the nine-article Axiom Doctrine and reports enabled enforcer plugins. Enforces nothing itself."
-author: Percy Keith Stewart
+author: Deploy Axiom
 license: MIT
 api_version: 1
 provides_tools: []

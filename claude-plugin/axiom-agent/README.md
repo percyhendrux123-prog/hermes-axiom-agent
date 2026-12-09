@@ -90,7 +90,7 @@ Run `claude plugin uninstall axiom-agent` and, if you added the marketplace, `cl
 
 I designed it, set the rules for what it may do, and tested it on my own system. AI agents wrote the files under my spec and review. I read Python; I don't claim to write it by hand.
 
-Percy Keith, Deploy Axiom. MIT license. The doctrine text is dedicated to the public domain under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/), as in the Hermes repository.
+Deploy Axiom. MIT license. The doctrine text is dedicated to the public domain under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/), as in the Hermes repository.
 
 ## Grok Build (Terminal UI)
 
