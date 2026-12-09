@@ -6,7 +6,7 @@ import re
 from . import files
 
 
-ENFORCERS = ('standing', 'hermes-axioma', 'tripwire', 'handydandy', 'hermes-gatekeeper')
+ENFORCERS = ('standing', 'hermes-axioma', 'tripwire', 'handydandy', 'hermes-gatekeeper', 'axl-gate')
 ALIASES = {'standing': ('standing', 'hermes-standing')}
 METADATA_CAP = 65536
 ENTRY_CAP = 1024  # directory entries inspected per inventory, across both levels

@@ -94,6 +94,7 @@ def test_public_runtime_state_is_refreshed_for_each_turn(tmp_path, monkeypatch):
     assert 'ENFORCED (' not in hook(ctx, 'pre_llm_call')()['context']
     assert 'LOADED (axiom-agent: log-only)' in hook(ctx, 'pre_llm_call')()['context']
     ctx.active.add('hermes-standing')
+    ctx.active.add('axl-gate')
     assert ctx.commands['doctrine']('').endswith('0 of 9 enforced on this install')
     assert '5 loaded' in ctx.commands['doctrine']('')
     assert 'LOADED (standing)' in hook(ctx, 'pre_llm_call')()['context']

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-NAMES = ('standing', 'hermes-axioma', 'tripwire', 'handydandy', 'hermes-gatekeeper')
+NAMES = ('standing', 'hermes-axioma', 'tripwire', 'handydandy', 'hermes-gatekeeper', 'axl-gate')
 
 
 def module():
@@ -21,7 +21,7 @@ class Context:
         return name in self.active
 
 
-@pytest.mark.parametrize('flags', list(product((False, True), repeat=5)))
+@pytest.mark.parametrize('flags', list(product((False, True), repeat=6)))
 def test_runtime_probe_for_every_enforcer_combination(tmp_path, flags):
     active = {name for name, flag in zip(NAMES, flags) if flag}
     ctx = Context(active)

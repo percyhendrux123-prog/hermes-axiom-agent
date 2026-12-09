@@ -25,7 +25,7 @@ def test_shipped_doctrine_and_articles_match_source():
         assert article.text in doctrine.text
 
 
-@pytest.mark.parametrize('active', [set(), {'hermes-axioma', 'hermes-gatekeeper', 'standing', 'tripwire', 'handydandy'}])
+@pytest.mark.parametrize('active', [set(), {'hermes-axioma', 'hermes-gatekeeper', 'standing', 'tripwire', 'handydandy', 'axl-gate'}])
 def test_compact_is_source_derived_with_all_headings_and_live_states(active):
     api = module()
     doctrine = api.load_doctrine()
@@ -53,7 +53,7 @@ def test_compact_is_source_derived_with_all_headings_and_live_states(active):
 def test_enforcer_mapping_comes_from_the_shipped_doctrine():
     articles = module().load_doctrine().articles
     assert [article.enforcers for article in articles] == [
-        ('hermes-axiom-agent',), ('hermes-axiom-agent',), ('hermes-axioma', 'hermes-gatekeeper'), ('standing',),
+        ('hermes-axiom-agent',), ('hermes-axiom-agent',), ('hermes-axioma', 'hermes-gatekeeper'), ('axl-gate',),
         ('standing',), ('tripwire',), ('handydandy',), ('hermes-gatekeeper',), ('hermes-axiom-agent',),
     ]
 
@@ -64,7 +64,7 @@ def test_enforcer_mapping_comes_from_the_shipped_doctrine():
 def test_builtin_articles_follow_this_plugins_enforcement_mode(builtin, label):
     api = module()
     doctrine = api.load_doctrine()
-    everything = {'hermes-axioma', 'hermes-gatekeeper', 'standing', 'tripwire', 'handydandy'}
+    everything = {'hermes-axioma', 'hermes-gatekeeper', 'standing', 'tripwire', 'handydandy', 'axl-gate'}
     compact = api.compact_context(doctrine, everything, builtin)
     assert len(compact) <= 1800
     for article in doctrine.articles:
@@ -80,7 +80,7 @@ def test_builtin_articles_follow_this_plugins_enforcement_mode(builtin, label):
 def test_labels_rise_only_on_evidence():
     api = module()
     arts = {a.number: a for a in api.load_doctrine().articles}
-    everything = {'hermes-axioma', 'hermes-gatekeeper', 'standing', 'tripwire', 'handydandy'}
+    everything = {'hermes-axioma', 'hermes-gatekeeper', 'standing', 'tripwire', 'handydandy', 'axl-gate'}
     # H73: an advisor, a nudge and a fail-open recorder are never more than LOADED.
     assert api.article_state(arts['III'], everything) == 'LOADED (axioma: advisor; gatekeeper)'
     assert api.article_state(arts['VI'], everything) == 'LOADED (tripwire: recorder)'

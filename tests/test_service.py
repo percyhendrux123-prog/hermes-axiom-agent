@@ -4,9 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 
-NAMES = ('standing', 'hermes-axioma', 'tripwire', 'handydandy', 'hermes-gatekeeper')
+NAMES = ('standing', 'hermes-axioma', 'tripwire', 'handydandy', 'hermes-gatekeeper', 'axl-gate')
 SELF = 'hermes-axiom-agent'
-EXPECTED = ((SELF,), (SELF,), ('hermes-axioma', 'hermes-gatekeeper'), ('standing',),
+EXPECTED = ((SELF,), (SELF,), ('hermes-axioma', 'hermes-gatekeeper'), ('axl-gate',),
             ('standing',), ('tripwire',), ('handydandy',), ('hermes-gatekeeper',), (SELF,))
 FOOTER_PHRASE = 'LOADED=on, unproven; TESTED=gate+named test shipped; ENFORCED=TESTED+live refusal.'
 
@@ -31,7 +31,7 @@ def service(tmp_path, monkeypatch, active=(), **settings):
 
 
 @pytest.mark.parametrize('mode', ['off', 'log', 'enforce'])
-@pytest.mark.parametrize('flags', list(product((False, True), repeat=5)))
+@pytest.mark.parametrize('flags', list(product((False, True), repeat=6)))
 def test_status_table_for_every_enforcer_combination(tmp_path, monkeypatch, flags, mode):
     active = {name for name, enabled in zip(NAMES, flags) if enabled}
     report = service(tmp_path, monkeypatch, active, enforcement=mode).command('')

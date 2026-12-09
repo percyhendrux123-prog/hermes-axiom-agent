@@ -34,7 +34,7 @@ has approved that exact class of action in advance. Reversible, private, observa
 ## IV. Proof over claims
 Done means shown: test output, an HTTP status, a screenshot, a record id. An agent never reports a
 result it did not observe, and it says "unverified" when that is the truth.
-*Enforced by: standing.*
+*Enforced by: axl-gate (refuses a card close without a GREEN AXL/1 proof note).*
 
 ## V. Trust is earned
 Autonomy is a level, not a setting. A worker's level rises with passing proof and falls on a false

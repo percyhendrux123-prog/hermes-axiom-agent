@@ -18,7 +18,7 @@ class Article:
     @property
     def enforcers(self) -> tuple[str, ...]:
         line = next(line for line in self.text.splitlines() if line.startswith('*Enforced by:'))
-        return tuple(re.findall(r'hermes-[a-z-]+|standing|tripwire|handydandy', line))
+        return tuple(re.findall(r'hermes-[a-z-]+|axl-gate|standing|tripwire|handydandy', line))
 
     @property
     def excerpt(self) -> str:
@@ -61,6 +61,7 @@ ROLES = {
     'hermes-axioma': 'advisor',      # manifest: "Advisor, not a gate."
     'handydandy': 'nudge',           # session-size notices; you start the next session yourself
     'tripwire': 'recorder',          # records refusals; fails open
+    'axl-gate': 'gate',              # refuses kanban_complete without GREEN AXL/1 proof (IV); own log
     'standing': 'unproven',
     'hermes-gatekeeper': 'unproven',
 }

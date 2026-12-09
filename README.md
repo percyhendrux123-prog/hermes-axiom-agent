@@ -20,7 +20,7 @@ redact and change nothing until the owner sets `enforcement: enforce`.
 | I | The chain of command | this plugin | `pre_tool_call` scope gate, bound by `subagent_start` and kanban card manifests |
 | II | The instruction boundary | this plugin | `pre_tool_call` taint mark and hold through Hermes's approval gate |
 | III | The gate | hermes-axioma or hermes-gatekeeper; the report lists which | separate plugins |
-| IV | Proof over claims | standing | separate plugin |
+| IV | Proof over claims | axl-gate | separate plugin (refuses a card close without a GREEN AXL/1 proof note) |
 | V | Trust is earned | standing | separate plugin |
 | VI | Every refusal is recorded | tripwire | separate plugin (this plugin also writes its own refusals) |
 | VII | Work is handed off, not dropped | handydandy | separate plugin |
@@ -69,7 +69,7 @@ No. | Article | Enforcer(s) | State
 I | The chain of command | hermes-axiom-agent | LOADED (axiom-agent: log-only)
 II | The instruction boundary | hermes-axiom-agent | LOADED (axiom-agent: log-only)
 III | The gate | hermes-axioma, hermes-gatekeeper | ADVISED
-IV | Proof over claims | standing | ADVISED
+IV | Proof over claims | axl-gate | ADVISED
 V | Trust is earned | standing | ADVISED
 VI | Every refusal is recorded | tripwire | ADVISED
 VII | Work is handed off, not dropped | handydandy | ADVISED
