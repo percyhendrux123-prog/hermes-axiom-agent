@@ -7,6 +7,7 @@ description: "Adds the nine-article Axiom Doctrine, reports enabled enforcer plu
 maintainer: percyhendrux123-prog
 tier: community
 category: automation
+requires_hermes: ">=0.23.6"
 platforms: [linux, macos]
 capabilities:
   provides_tools: []

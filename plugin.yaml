@@ -5,6 +5,7 @@ description: "Adds the nine-article Axiom Doctrine, reports enabled enforcer plu
 author: Deploy Axiom
 license: MIT
 api_version: 1
+requires_hermes: ">=0.23.6"
 provides_tools: []
 provides_hooks: [pre_llm_call, pre_tool_call, post_tool_call, subagent_start, on_kanban_worker_spawned, on_session_end, post_approval_response]
 config_schema:

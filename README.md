@@ -44,7 +44,7 @@ and action labels from that file; it does not maintain a separate wording source
 
 ## Install
 
-Requires Python 3.10+ on macOS or Linux and Hermes's documented plugin context APIs.
+Requires Hermes 0.23.6 or newer and Python 3.10+ on macOS or Linux.
 The safe-read guarantees need POSIX descriptor support; on a platform without it,
 owner additions are reported unavailable and installed state as unknown.
 From the official Hermes plugin catalog:
@@ -339,11 +339,27 @@ deliberate step is the 30-second wait plus the single prompt.
 ## What it will not do
 
 - Make network, subprocess or model calls, or start background work.
-- Read credentials, message history, tool results or unrelated owner files. The
-  gates read tool-call arguments in memory and never store them.
+- Read credential stores, message history or tool results. The gates read tool-call
+  arguments in memory and never store them.
+- Read files outside `<HERMES_HOME>/axiom/` other than the ones listed next.
 - Import or run another plugin's code, install enforcers or change their settings.
 - Write anywhere but `<HERMES_HOME>/axiom/`.
 - Make any setup safe, compliant or correct merely by adding doctrine text or gates.
+
+### Files it reads outside its own data
+
+All read-only, all local, contents never stored or sent:
+
+- `<HERMES_HOME>/config.yaml`: read as text by the calm guard to find `approvals.mode`.
+  Nothing else in it is used or recorded.
+- The kanban board (`kanban.db`, or `HERMES_KANBAN_DB`): one query that matches a worker
+  session to its card.
+- The front-desk plugin's `plugin-data/front-desk/desk.db`, when present: category, title,
+  detail and time of recent escalations, checked for an active alert. Only the category
+  name chosen by this plugin is ever shown.
+- From a profile, the kanban and front-desk files of the parent Hermes home are read too.
+- Other plugins' manifests (the `name:` line) and the optional owner additions file, both
+  described above.
 
 ## Enforcer plugins
 
