@@ -47,7 +47,7 @@ and action labels from that file; it does not maintain a separate wording source
 Requires Python 3.10+ on macOS or Linux and Hermes's documented plugin context APIs.
 The safe-read guarantees need POSIX descriptor support; on a platform without it,
 owner additions are reported unavailable and installed state as unknown.
-Once the catalog entry is admitted:
+From the official Hermes plugin catalog:
 
 ```sh
 hermes plugins install hermes-axiom-agent
@@ -351,15 +351,14 @@ These are separate plugins with their own limits and configuration:
 
 | Plugin | Install |
 |---|---|
-| [standing](https://github.com/percyhendrux123-prog/hermes-standing) | `hermes plugins install standing` |
+| [standing](https://github.com/percyhendrux123-prog/hermes-standing) | `hermes plugins install hermes-standing` |
 | [hermes-axioma](https://github.com/percyhendrux123-prog/hermes-axioma) | `hermes plugins install hermes-axioma` |
 | [tripwire](https://github.com/percyhendrux123-prog/hermes-tripwire) | `hermes plugins install tripwire` |
 | [handydandy](https://github.com/percyhendrux123-prog/hermes-handydandy) | `hermes plugins install handydandy` |
 | [hermes-gatekeeper](https://github.com/percyhendrux123-prog/hermes-gatekeeper) | `hermes plugins install hermes-gatekeeper` |
 
-The install commands use catalog names. Until a plugin's catalog entry is
-admitted, install it from its repository instead, for example
-`hermes plugins install percyhendrux123-prog/hermes-standing`.
+The install commands use catalog names. The catalog installs a
+reviewed, exact commit, which can be older than this repository's latest version.
 
 Enable a plugin explicitly after installing it. This package never does so.
 
