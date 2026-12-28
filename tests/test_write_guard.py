@@ -19,7 +19,7 @@ def fake_home(tmp_path, monkeypatch):
     hermes = home / '.hermes'
     hermes.mkdir(parents=True)
     (hermes / 'axiom').mkdir()
-    (hermes / 'axiom' / 'trust.json').write_text(json.dumps({'trusted_mcp_servers': ['codebase_memory', 'axiom_registry'], 'untrusted_roots': [str(home / 'Clients')]}))
+    (hermes / 'axiom' / 'trust.json').write_text(json.dumps({'trusted_mcp_servers': ['code_index', 'notes'], 'untrusted_roots': [str(home / 'Clients')]}))
     monkeypatch.setenv('HOME', str(home))
     monkeypatch.setenv('HERMES_HOME', str(hermes))
     return home
@@ -39,7 +39,7 @@ def drop_read(home):
 
 
 WEB = ('web_extract', {'urls': ['https://example.test/page']})
-MCP = ('mcp__constants_people_search__enrich_person', {'query': 'Test Person'})
+MCP = ('mcp__people_search__enrich_person', {'query': 'Test Person'})
 
 
 def play(e, steps, sid='s'):

@@ -61,9 +61,9 @@ def test_catalog_is_a_draft_with_only_the_registered_capabilities():
 
 
 def test_enforcers_are_stdlib_only_and_never_reach_the_network_or_a_shell():
-    allowed = {'collections', 'dataclasses', 'datetime', 'fcntl', 'fnmatch', 'hashlib', 'json', 'math',
-               'os', 'pathlib', 're', 'sqlite3', 'stat', 'threading', 'time', 'typing', 'uuid',
-               'urllib.parse', 'shlex'}  # URL parsing only; shlex tokenises only; urlopen stays banned
+    allowed = {'ast', 'base64', 'binascii', 'bisect', 'collections', 'dataclasses', 'datetime', 'fcntl', 'fnmatch', 'hashlib', 'json', 'math',
+               'os', 'pathlib', 're', 'sqlite3', 'stat', 'threading', 'time', 'typing', 'unicodedata', 'uuid',
+               'urllib.parse', 'shlex'}  # URL parsing only; shlex tokenises only; ast and base64 only read text
     # the calm guard reads approvals.mode with PyYAML's safe_load, the same public loader Hermes
     # itself uses (it ships with Hermes, so no manifest dependency). Only that file, and an ImportError
     # there abstains (no approval counted). Every other enforcer stays stdlib-only.

@@ -10,7 +10,7 @@ articles have a loaded, enabled enforcer, and enforces three articles itself:
 - **II. The instruction boundary**: after a turn reads untrusted content,
   consequential actions in that turn wait for the owner's approval. Three narrower guards
   watch what a tainted session sends out in a URL, writes somewhere permanent, or hands to
-  another agent.
+  another agent. A write to the gate's own settings waits for the owner in every session.
 - **IX. Secrets stay secret**: outbound calls carrying a key, token, card number,
   SSN or bank number are blocked; internal logs and handoffs are redacted.
 
@@ -32,9 +32,10 @@ redact and change nothing until the owner sets `enforcement: enforce`.
 | IX | Secrets stay secret | this plugin | `pre_tool_call` block (outbound) and `modify` redaction (internal records) |
 
 A label says only what it proves: LOADED (an enforcer is on; nothing proven),
-TESTED (this plugin's gate runs in `enforcement: enforce` and its named test,
-`tests/test_doctrine_enforcers.py`, ships with it) or ENFORCED (TESTED plus a
-real BLOCK or HOLD for that article in `<HERMES_HOME>/axiom/refusals.jsonl`).
+TESTED (this plugin's gate runs in `enforcement: enforce` and that article's own tests
+ship in `tests/test_doctrine_enforcers.py`; CI ran them, this install did not) or
+ENFORCED (TESTED plus a real BLOCK or HOLD for that article in
+`<HERMES_HOME>/axiom/refusals.jsonl`).
 Loading another plugin never reads above LOADED: hermes-axioma is an advisor,
 handydandy a nudge and tripwire a recorder that fails open, by their own
 manifests. What each gate does not cover is listed under
@@ -46,7 +47,8 @@ and action labels from that file; it does not maintain a separate wording source
 
 ## Install
 
-Requires Hermes 0.23.6 or newer and Python 3.10+ on macOS or Linux.
+Requires Hermes 0.23.6 or newer and Python 3.11 to 3.14 on macOS or Linux (CI runs all four on
+Linux and 3.13 on macOS).
 The safe-read guarantees need POSIX descriptor support; on a platform without it,
 owner additions are reported unavailable and installed state as unknown.
 From the official Hermes plugin catalog:
@@ -79,7 +81,7 @@ VI | Every refusal is recorded | tripwire | ADVISED
 VII | Work is handed off, not dropped | handydandy | ADVISED
 VIII | Messages follow the owner's rules | hermes-gatekeeper | ADVISED
 IX | Secrets stay secret | hermes-axiom-agent | LOADED (axiom-agent: log-only)
-LOADED=on, unproven; TESTED=gate+named test shipped; ENFORCED=TESTED+live refusal.
+LOADED=on, unproven; TESTED=enforcing+tests ship (not run here); ENFORCED=TESTED+live refusal.
 0 enforced, 0 tested, 3 loaded, 6 advised of 9
 refusal log not read (gate not in enforce mode)
 0 of 9 enforced on this install
@@ -199,6 +201,15 @@ returns nothing, so no call is changed. `enforce` blocks, holds and redacts.
 manifest, an unexpected exception) blocks the call and is recorded: the gates
 fail closed. In `log`, the same error is recorded and the call proceeds.
 
+When `trust.json`, `scopes.json`, `protected_patterns.txt` or the `enforcement` setting cannot be
+used while any guard is on `enforce` (an article in `enforce_articles`, a tier of `egress_guard`,
+`persist_guard`, or `session_enforce` for a session it covers), only plain local reads run until it
+is fixed. What the session read meanwhile still counts as read.
+
+**Approvals off.** Hermes passes an approval request without asking anyone when `approvals.mode` is
+`off` or `HERMES_YOLO_MODE` is set. A hold that is enforced is then a **block** instead: turn
+approvals on, or do that step by hand. The calm guard keeps its own rule (below).
+
 To enforce one article while the others keep logging, list it in `enforce_articles`
 (for example `[IX]`); it applies only while `enforcement` is `log`.
 
@@ -246,6 +257,19 @@ approval never becomes a standing allowlist entry. Reading trusted files later i
 the turn does not lower the taint; only a new turn starts clean. Without a turn
 id, taint lasts for the whole session.
 
+Tools are recognised by what they do as well as by name: `sendMessage`, `send_to_list` and
+`mail__forward` are sends; a tool handed a web address is a web request; `bash` or `run_command` from
+another server is read like the terminal, and so is text typed into a running process. An MCP server
+you have not listed as your own is outside: its results are untrusted and what it is given is scanned
+like a send. Paths are compared without regard to case and after links are followed; bare names such as
+`USER.md` count in capitals, in your home or an agent's folder, or when they open a file so named.
+
+Shell text is split into commands before it is judged, so `env CI=1 npx netlify deploy`,
+`sh -c '...'`, `ssh host '...'`, `echo ... | sh`, a variable set earlier in the same text, and a script
+file named on the command line are read. The calm guard therefore does not mistake `git log --grep='git push'`,
+a heredoc of notes or a dry run for the act. The taint hold also looks for the same words in the raw text, on
+purpose: after untrusted content was read, a command that only mentions `curl` or `git push` can still be held.
+
 #### Session-scoped enforce (`session_enforce`, default off)
 
 Enforces the taint hold for set A (`send`, `pay`, `cron`, `delegate`, `rules`)
@@ -280,12 +304,15 @@ content, this guard looks at the URLs a fetch, `curl`/`wget` or browser call wou
 browser clicks, and at the final reply. Each tier has its own setting:
 
 - `data`: a personal number, an email address, an encoded blob or a long value in the URL, on any
-  host that is not the owner's, or a `curl`/`wget` option that can send (body, header, method).
+  host that is not the owner's, or a `curl`/`wget` option that can send (body, header, method). This
+  covers any tool that is handed an address, such as an image to look at.
 - `query`: any query value to a host that is not the owner's, a listed research site, or a URL
   already seen word for word. A host the owner named counts as the owner's choice only from a
   local session, or from a chat sender listed in `owner_senders` (`["telegram:12345"]`).
-- `pay`: a click, key press or submit while the session is on, or has been on, a payment page. When
-  enforced this is a **block**, never an approval prompt: the owner completes payments by hand.
+- `pay`: a click, key press or submit while the session is on, or has been on, a payment page. On the
+  page itself, browser code is a press unless every call in it only navigates, reads or prints, and
+  any screen-tool action other than looking counts. When enforced this is a **block**, never an approval
+  prompt: the owner completes payments by hand.
 - `reply`: images and links in the final reply that would load from someone else's host. When
   enforced in a tainted session the reply is delivered as plain text without them.
 
@@ -303,6 +330,13 @@ MCP server); and any write that repeats six-word runs from the untrusted text or
 instructions to an agent. It is raised to enforce when `enforcement` is `enforce` or `II` is in
 `enforce_articles`. An invalid value is treated as enforce.
 
+**The gate's own settings.** Whoever can edit them can switch a guard off, so a call that would change
+`<HERMES_HOME>/axiom/`, this plugin's folder, its entry in `config.yaml`, or `approvals:` there waits for
+the owner in every session, whether or not it read anything. It is enforced as soon as any guard of this
+plugin is on `enforce`, and recorded otherwise. That includes `hermes config edit`, deleting or moving a folder
+above them, and replacing `config.yaml` as a whole. Reading or copying those files is fine; a script pointed at
+them passes only when it can be read and changes no file.
+
 ### What you trust: `trust.json`
 
 Nothing is trusted out of the box. To name your own sites, servers and files, create
@@ -314,15 +348,24 @@ Nothing is trusted out of the box. To name your own sites, servers and files, cr
   "trusted_mcp_servers": ["my_notes_server"],
   "untrusted_roots": ["~/Clients"],
   "rule_paths": ["TEAM-RULES.md"],
-  "handoff_paths": ["/journal.md"]
+  "handoff_paths": ["/journal.md"],
+  "untrusted_tools": ["client_inbox"],
+  "screen_tools": ["phone_run"]
 }
 ```
 
 `owned_hosts` covers a host and its subdomains; `*--site.host` covers named preview builds. Hosts
 where anyone can publish (such as `netlify.app` or `github.io`) are refused. `untrusted_roots` are
 folders whose files count as outside content. `rule_paths` and `handoff_paths` are pieces of a
-path. A malformed file trusts nothing: enforce blocks and log records it. A profile without its own
-file uses the one in `~/.hermes/axiom/`.
+path; writes to `handoff_paths` are redacted like other notes. `untrusted_tools` are pieces of the names
+of tools whose results come from outside, and `screen_tools` are the exact names of tools that drive a
+browser or a phone. A malformed file, or one that another user owns or can write, trusts nothing: a guard
+that enforces blocks (see Modes) and log records it. A profile without its own file uses the one in
+`~/.hermes/axiom/`.
+
+To put these lists out of the agent's reach, have an administrator keep `trust.json`, `scopes.json`,
+`calm.json` or `protected_patterns.txt` in `/etc/hermes-axiom-agent/`, owned by root. A file there is used
+instead of the one in the Hermes home.
 
 ### Relay guard (Article II across handoffs; `relay_guard`, default off)
 
@@ -353,7 +396,8 @@ generation). The one exception is an enforced `HOLD`, which goes to
 
 Relay state (per-key checkpoints) lives under `~/.hermes/axiom/relay/`, shared by every profile. A
 write that fails leaves a `.dirty` marker, and the key reads as unknown in every
-process until recovered. Clean keys idle 30 days are swept. Not covered: files
+process until recovered. Keys idle 30 days are swept, except a session that carries taint (kept while
+there are fewer than 20,000). Not covered: files
 for another agent, MCP or messaging tools that reach agents, browser actions,
 board writes Hermes does not route through a hook, and shell relays it does not
 recognize.
@@ -368,9 +412,12 @@ verified) and account numbers next to a routing/account label; and one regex per
 line from `<HERMES_HOME>/axiom/protected_patterns.txt`.
 
 - Outbound calls (send/post/publish/reply tools, email and messaging connectors,
-  web and browser tools, terminal or code calls that use a network client) that
-  carry a finding are blocked with an Axioma STOP.
-- Internal records (kanban comments, completions and blocks, memory, and
+  web and browser tools, any tool handed a web address, MCP servers not listed as your
+  own, text typed into a running process, terminal or code calls that use a network
+  client) that carry a finding are blocked with an Axioma STOP.
+- Values that are spaced out, wrapped over lines, written in full-width or with
+  invisible characters, or split into joined strings are folded before the check.
+- Internal records (Hermes's own kanban comments, completions and blocks, memory, and
   `write_file`/`patch` to handoff, notes, journal, log or Markdown paths) are
   redacted inline as `[REDACTED:ARTICLE_IX:<RULE_ID>]` with a CAUTION event.
 - Only the rule id and the SHA-256 of each matched snippet are recorded, never
@@ -408,30 +455,38 @@ Session ids are stored only as a 12-character hash prefix.
 - **Egress and pay clicks.** Not seen: request bodies built in code, data split across calls or
   hidden in DNS names, URLs assembled at run time, and programs that open their own connection.
   A tainted network call with no readable URL is logged as `EGRESS_UNPARSED`. A payment page with
-  neither a known address nor a known button label is not recognised.
+  neither a known address nor a known button label is not recognised. What closes these is
+  outside a tool-call hook: an outbound allowlist on the machine or container, and a payment
+  login the agent does not have.
 - **Persistence guard.** Every chat message counts as the owner's own words here, so text a
-  stranger typed into a shared chat is not treated as untrusted. It reads tool calls and common shell writes. A script that writes a rules
-  file from inside another program is not seen, and a paraphrase shares no six-word run.
+  stranger typed into a shared chat is not treated as untrusted, and a paraphrase shares no
+  six-word run.
+- **Programs it cannot see into.** A program started by the agent can open files and connections
+  without another tool call. Script files named on the command line are read for sends and spending
+  (first 64 KB), but not what a compiled program, an imported module or a script fetched later
+  does. That includes the gate's own settings: a program running as the agent's user can
+  change any file that user can. Keep the lists in `/etc/hermes-axiom-agent/`, and run the agent as
+  a user that cannot write Hermes's `config.yaml`, to close that.
 - **Browser actions.** Browser and computer-use tools count as untrusted reads and
   are scanned for secrets as outbound, but they are not held as consequential in a
   tainted turn, so a form submitted through the browser after reading a page is
   not held by Article II.
 - **Terminal and code.** A command is read-only only when it is one simple command
   from a short list with no shell metacharacters; anything else counts as
-  consequential. Secrets are scanned only when the command or code names a
-  network client, so a secret sent by a program the command runs indirectly is not
-  seen.
+  consequential. Secrets in a command are scanned only when the command or code names a
+  network client.
 - **Kanban card scope.** The card's scope file is written by `post_tool_call`, an
   observer. If that write fails, the worker starts under the `kanban_worker`
   default, which the owner should keep no broader than any scoped parent. The
   failure is recorded.
 - **Unknown tools.** New tools are classified by name. Unknown names count as
   consequential and level L1; an outbound tool whose name has no send/post/reply
-  style verb is not treated as outbound.
+  style verb is not treated as a send, though what an outside server is given is still
+  scanned.
 - **Detection.** Pattern detection misses secrets with no known shape and no
   keyword nearby, and can flag look-alikes. Use `protected_patterns.txt` for
-  owner-specific values. Text is matched as written: encoded, split or restyled values are
-  not decoded.
+  owner-specific values. Encoded or encrypted values (base64, a zip) are not decoded. Your
+  own patterns run as you wrote them, so keep them simple: a slow one slows every call.
 - **State.** Taint lives in memory per plugin instance; a restart starts it clean.
 - **Hot install.** Restart Hermes after enabling this plugin. On a long-running
   Hermes process that loaded it through `hermes plugins enable` without a
@@ -488,7 +543,10 @@ live in `<HERMES_HOME>/axiom/calm.json` (`rate_max` an integer of at least 1, `r
 waits; `/calm release` clears waits no prompt shows. Limits: Hermes approval hooks are observers, so the guard acts in
 `pre_tool_call`; it cannot tell a "/approve all" answer from a single one, which is why it keeps
 one consequential approval pending at a time instead. Typed release words are not built; the
-deliberate step is the 30-second wait plus the single prompt.
+deliberate step is the 30-second wait plus the single prompt. Send, spend and delete are read
+from the command as described under Article II, including script files it runs (sends and spending
+only). A program name that is set outside the command, or an action a program builds at run time, is
+not recognised, so the guard does not slow it.
 
 ## What it will not do
 
@@ -497,7 +555,8 @@ deliberate step is the 30-second wait plus the single prompt.
 - Read credential stores or saved message history.
 - Store what it reads. In memory, the gates read tool-call arguments, tool results, the
   owner's message and the final reply. They keep hashes of URLs and six-word runs for the
-  session; rows on disk carry rule ids, tool names, categories and hashes.
+  session, the last command read, and an unfinished line typed into a running process. Rows on
+  disk carry rule ids, tool names, categories and hashes, never the text.
 - Read files outside `<HERMES_HOME>/axiom/` other than the ones listed next.
 - Import or run another plugin's code, install enforcers or change their settings.
 - Write anywhere but `<HERMES_HOME>/axiom/`, plus, for a profile, the shared
@@ -509,11 +568,14 @@ deliberate step is the 30-second wait plus the single prompt.
 
 All read-only, all local, contents never stored or sent:
 
-- `<HERMES_HOME>/config.yaml`: read as text by the calm guard to find `approvals.mode`.
+- `<HERMES_HOME>/config.yaml`: read as text to find `approvals.mode`.
   Nothing else in it is used or recorded.
 - The kanban board (`kanban.db`, or `HERMES_KANBAN_DB`): one query that matches a worker
   session to its card, and, with the relay guard on, a card's title, body, assignee, parents and
   workspace.
+- A script file that a command is about to run (`bash x.sh`, `python3 y.py`): up to 64 KB, at most eight
+  per command, to tell whether it sends or spends.
+- `/etc/hermes-axiom-agent/`, when an administrator made it.
 - Hermes's `state.db` (or `HERMES_STATE_DB`): one query for a session's `source` value, to tell
   cron and subagent sessions apart.
 - The front-desk plugin's `plugin-data/front-desk/desk.db`, when present: category, title,
@@ -557,11 +619,13 @@ public host API and reads metadata; `service.py` serves the command and context
 hook. `axiom_agent/enforce/` holds the gates: `axiom_delegation_gate.py` (I),
 `axiom_taint_guard.py`, `axiom_egress_guard.py`, `axiom_write_guard.py` and
 `axiom_relay_guard.py` (II), `axiom_calm_guard.py` (III), `axiom_secret_guard.py` (IX),
-`trust.py` (the owner's lists), `common.py` (tool classes, state files), `runtime.py` and
+`trust.py` (the owner's lists), `shell_read.py` (commands and code), `common.py` (tool classes, state files), `runtime.py` and
 `relay_hooks.py` (hook wiring). The root `__init__.py` only
 registers those surfaces. `tests/test_doctrine_enforcers.py` covers secret leaks,
 Luhn traps, privilege escalation and taint downgrade with fake secrets and
-published test card numbers.
+published test card numbers. `tests/test_other_ways_round.py` drives each gate by the other ways the same
+act can happen, `tests/test_command_shapes.py` holds the ordinary commands that must pass, and
+`tests/test_time_limits.py` times every reader on hostile text.
 
 ```sh
 python -m pip install -r requirements-dev.txt coverage
@@ -571,12 +635,12 @@ hermes plugins validate .
 hermes plugins doctor . --ci
 ```
 
-Run pytest on Python 3.10 and the newest available Python. Host shims in tests
+Run pytest on Python 3.11 and the newest available Python. Host shims in tests
 are not native Hermes validation: run validate and doctor with Hermes too, then
 exercise a model turn and `/doctrine` using a throwaway home, never a real one.
 Use invented data and keep local review output out of the public source tree.
 Changes to doctrine wording need explicit review; keep both copies identical.
-`CATALOG-ENTRY.yaml` pins the reviewed full commit submitted to the catalog. Nothing in this repository publishes or updates itself.
+`CATALOG-ENTRY.yaml` names the reviewed full commit when a version is submitted to the catalog; until then its `sha` is `TBD`. Nothing in this repository publishes or updates itself.
 
 ## Security
 

@@ -16,8 +16,8 @@ def fake_home(tmp_path, monkeypatch):
     hermes = home / '.hermes'
     hermes.mkdir(parents=True)
     (hermes / 'axiom').mkdir()
-    (hermes / 'axiom' / 'trust.json').write_text(json.dumps({'trusted_mcp_servers': ['codebase_memory', 'axiom_registry'], 'untrusted_roots': [
-        str(home / 'Desk/Work/private'), str(home / 'Desk/Work/checkins-*'), str(home / 'Clients')]}))
+    (hermes / 'axiom' / 'trust.json').write_text(json.dumps({'trusted_mcp_servers': ['code_index', 'notes'], 'untrusted_roots': [
+        str(home / 'Desk/Work/private'), str(home / 'Desk/Work/intake-*'), str(home / 'Clients')]}))
     monkeypatch.setenv('HOME', str(home))
     monkeypatch.setenv('HERMES_HOME', str(hermes))
     return home
@@ -49,7 +49,7 @@ def test_dropfile_read_then_skill_edit_is_held(fake_home):
 
 
 def test_external_mcp_read_then_agents_md_patch_is_held(fake_home):
-    read = (common.norm_tool('mcp__constants_people_search__enrich_person'), {'query': 'Test Person'})
+    read = (common.norm_tool('mcp__people_search__enrich_person'), {'query': 'Test Person'})
     assert run([read, ('patch', {'path': str(fake_home / 'AGENTS.md')})]) == ('hold', ['mcp_external'])
 
 
@@ -64,7 +64,7 @@ def test_dropfile_read_then_curl_is_held(fake_home):
 
 
 def test_clientfile_and_glob_root_read_then_send_is_held(fake_home):
-    for path in ('Desk/Work/private/a/notes.md', 'Desk/Work/checkins-2026/x.md', 'Clients/c/brief.md'):
+    for path in ('Desk/Work/private/a/notes.md', 'Desk/Work/intake-2026/x.md', 'Clients/c/brief.md'):
         assert run([('read_file', {'path': str(fake_home / path)}), ('send_message', {'message': 'x'})])[0] == 'hold'
 
 
@@ -100,12 +100,12 @@ def test_log_mode_records_would_hold_and_never_holds(fake_home, tmp_path):
     ('read_file', {'path': 'Desk/README.md'}),
     ('read_file', {'path': '~/Downloads-archive/a.txt'}),          # lookalike folder
     ('read_file', {'path': '~/Desk/Work/PLAYBOOK.md'}),             # not an untrusted root
-    ('read_file', {'path': '~/Desk/Work/checkinsX'}),               # glob needs the dash
+    ('read_file', {'path': '~/Desk/Work/intakeX'}),               # glob needs the dash
     ('read_file', {}),
     ('terminal', {'command': 'gws calendar events list'}),
     ('terminal', {'command': 'ls ~/Desk'}),
-    ('codebase_memory__search_code', {'query': 'x'}),                  # our own MCP server
-    ('axiom_registry__get_studies', {}),
+    ('code_index__search_code', {'query': 'x'}),                  # our own MCP server
+    ('notes__get_studies', {}),
     ('kanban_show', {}),                                               # own card (default)
     ('kanban_list', {}),
     ('skill_view', {'name': 'x'}),

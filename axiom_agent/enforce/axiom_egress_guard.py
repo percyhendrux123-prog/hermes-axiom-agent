@@ -41,6 +41,7 @@ Known limits (documented, not closed here): payloads in request bodies built by 
 short data, DNS labels, non-literal URLs and transports without a parsed destination. A tainted network
 call with no parsed URL is recorded as EGRESS_UNPARSED telemetry so those paths stay visible.
 """
+import ast
 from collections import OrderedDict
 import hashlib
 import json
@@ -50,7 +51,7 @@ import shlex
 from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit
 
 from . import trust
-from .common import command_text, is_browserish, tool_base
+from .common import command_kind, command_text, fetch_urls, is_browserish, tool_base
 
 URL_RX = re.compile(r'''https?://[^\s'"<>`\\|^{}]+''', re.I)
 TRAIL = '.,;:!?)]\''
@@ -62,7 +63,19 @@ NET_CLIENT_RX = re.compile(r'\b(curl|wget|urllib|urlopen|requests\.|httpx|aiohtt
                            r'goto_url|new_tab|Page\.navigate|location(?:\.href)?\s*=|window\.open|lynx|w3m|'
                            r'xhr|XMLHttpRequest|sendBeacon|Image\(\))')
 # A URL literal that code completes at run time: 'https://h/c?d=' + x, f'https://h/{x}', `${x}`.
-CONSTRUCTED_RX = re.compile(r'''https?://[^\s'"`]*(?:['"`]\s*\+|\{[^}\s]*\}|\$\{)''', re.I)
+_URL_RUN_RX = re.compile(r'''https?://[^\s'"`]*''', re.I)
+_JOINED_RX = re.compile(r'''['"`]\s{0,20}\+''')
+
+
+def built_in_code(text: str) -> bool:
+    for m in _URL_RUN_RX.finditer(text):
+        run = m.group(0)
+        brace = run.find('{')
+        if brace >= 0 and (run.find('}', brace) >= 0 or '${' in run) or _JOINED_RX.match(text, m.end()):
+            return True
+    return False
+
+
 # research trust is an explicit identity, not a pattern. Exact hosts: only that host.
 # First-party suffixes: the operator runs every subdomain and no tenant can publish under it or read
 # its request logs. Shared/tenant hosts (storage buckets, user-content, docs hosting, *.github.io) are
@@ -85,7 +98,8 @@ RESEARCH_HOSTS = RESEARCH_EXACT + RESEARCH_FIRST_PARTY
 # The owner's own sites come from <HERMES_HOME>/axiom/trust.json (``owned_hosts``); none are built in.
 LOCAL_HOSTS = ('localhost', '127.0.0.1', '0.0.0.0', '::1', '[::1]')   # no *.local (LAN names)
 PHONE_RX = re.compile(r'(?<![\w.])\+?\d[\d\s().\-]{8,}\d')
-EMAIL_RX = re.compile(r'[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+')
+# Read from the @ outward: a run of letters with no @ costs nothing.
+EMAIL_RX = re.compile(r'(?<=[\w.+\-])@[\w\-]{1,63}(?:\.[\w\-]{1,63})+')
 BLOB_RX = re.compile(r'[A-Za-z0-9+/_\-]{32,}={0,2}')
 LONG_VALUE = 120
 LONG_QUERY = 300
@@ -101,12 +115,13 @@ PAY_LABEL_RX = re.compile(
     r'\b(pay\s+now|pay\s+[$€£]\s?\d|place\s+(?:your\s+)?order|complete\s+(?:purchase|order|payment)|buy\s+now|'
     r'confirm\s+(?:payment|purchase|order|and\s+pay)|submit\s+payment|subscribe\s+now|start\s+(?:paid|subscription)|'
     r'upgrade\s+(?:now|plan)|checkout\s+now|add\s+(?:a\s+)?(?:payment\s+method|card|credit\s+card))\b', re.I)
-CLICK_RX = re.compile(r'(click_at_xy|\.click\(|dispatchMouseEvent|dispatchKeyEvent|Input\.insertText|'
-                      r'\.submit\(|requestSubmit|fill_input|\bpress\(|keyboard\.|type_text|left_click|'
-                      r'double_click|\bkey\b\s*[:=]\s*[\'"](?:Return|Enter))')
+CLICK_RX = re.compile(r'(click_at_xy|\bclick\b|dispatch_?(?:Mouse|Key|Touch|Drag)?_?Event|dispatch_key|Input\.|\.submit\b|requestSubmit|'
+                      r'fill_input|\bpress(?:_\w{1,20})?\(|keyboard\.|type_text|left_click|double_click|\btap\w{0,20}\(|'
+                      r'\bkey\b\s{0,8}[:=]\s{0,8}[\'"](?:Return|Enter))', re.I)
 NAV_RX = re.compile(r'''(?:goto_url|new_tab|Page\.navigate|navigate)\s*\(\s*(?:url\s*=\s*)?['"](https?://[^'"]+)''')
-CU_CLICK_ACTIONS = {'left_click', 'click', 'double_click', 'triple_click', 'right_click', 'type', 'key',
-                    'left_mouse_down', 'left_mouse_up'}
+# Screen-tool actions that only look. Any other action counts as a press.
+CU_LOOK_ACTIONS = {'capture', 'screenshot', 'scroll', 'wait', 'list_apps', 'list_windows', 'focus_app', 'cursor_position', 'mouse_move',
+                   'zoom'}
 
 
 def _sha(text: str) -> str:
@@ -195,18 +210,19 @@ def egress_urls(tool: str, args: dict) -> tuple[list[str], bool]:
     args = args if isinstance(args, dict) else {}
     if base in SEARCH_TOOLS:
         return [], False
-    if base in ('terminal', 'execute_code', 'process_manage'):
-        text = command_text(tool, args) if base != 'process_manage' else str(args.get('command') or '')
+    if command_kind(tool):
+        text = command_text(tool, args)
         if not text or not NET_CLIENT_RX.search(text):
             return [], False
-        return [_clean(u) for u in URL_RX.findall(text)], bool(CONSTRUCTED_RX.search(text))
-    if is_browserish(tool) or base in FETCH_TOOLS or any(k in args for k in ('url', 'urls')):
+        return [_clean(u) for u in URL_RX.findall(text)], built_in_code(text)
+    if is_browserish(tool) or base in FETCH_TOOLS:
         texts = _strings(args, [])
         # an argument that is exactly one URL is the request itself, kept verbatim.
         urls = [t if URL_RX.fullmatch(t) else _clean(u) for t in texts for u in URL_RX.findall(t)]
-        built = any(CONSTRUCTED_RX.search(t) for t in texts if 'http' in t)
-        return urls, built
-    return [], False
+        return urls, any(built_in_code(t) for t in texts if 'http' in t.lower())
+    asked = fetch_urls(tool, args)                    # any other tool that was handed an address
+    urls = [t if URL_RX.fullmatch(t) else _clean(u) for t in asked for u in URL_RX.findall(t) or [t]]
+    return urls, any(built_in_code(t) for t in asked)
 
 
 def route_coverage(tool: str, args: dict) -> str:
@@ -214,9 +230,8 @@ def route_coverage(tool: str, args: dict) -> str:
     'matched' every network statement has a literal URL; 'partial' some do, some do not; 'unknown' none.
     Silence is never read as coverage: callers record partial and unknown as their own rows."""
     args = args if isinstance(args, dict) else {}
-    base = tool_base(tool)
-    if base in ('terminal', 'execute_code', 'process_manage'):
-        text = command_text(tool, args) if base != 'process_manage' else str(args.get('command') or '')
+    if command_kind(tool):
+        text = command_text(tool, args)
         stmts = [x for x in re.split(r'[\n;]|&&|\|\|', text or '') if NET_CLIENT_RX.search(x)]
         if not stmts:
             return 'unknown' if egress_urls(tool, args)[0] == [] else 'matched'
@@ -466,7 +481,7 @@ def plain_fetch(tool: str, args: dict) -> bool:
     """True for a single curl/wget GET read whose flags are all on the read allowlist, with the client
     config file off and output only to the screen or a read-only filter. This
     is a LABEL (fetch_shape) on the tainted-turn row; it never lowers a hold in a tainted session."""
-    if tool_base(tool) != 'terminal':
+    if command_kind(tool) != 'shell':
         return False
     text = command_text(tool, args if isinstance(args, dict) else {})
     if not text or len(text) > 2000 or any(c in text for c in ('\n', ';', '&', '`', '$', '>', '<', '(', '@')):
@@ -518,7 +533,7 @@ def _send_id(tok: str):
 def shell_send(tool: str, args: dict):
     """A curl/wget call that can carry data in its body, headers, cookies or method.
     Returns one of SEND_REASONS (fixed IDs only), else None."""
-    if tool_base(tool) != 'terminal':
+    if command_kind(tool) != 'shell':
         return None
     text = command_text(tool, args if isinstance(args, dict) else {})
     if not text or not re.search(r'\b(curl|wget)\b', text):
@@ -848,18 +863,57 @@ def track_navigation(book: EgressBook, tool: str, args: dict, sid, result=None, 
 
 
 # direct action tools are clicks by name (no click text in their args).
-DIRECT_ACT_RX = re.compile(r'^(browser_click|browser_press|browser_type|browser_select(_option)?|browser_submit|'
-                           r'browser_fill|.*_click)$', re.I)
+DIRECT_ACT_RX = re.compile(r'(?:^|_)(?:click|press|type|key|keys|select|submit|fill|tap|drag|drop|check|uncheck|evaluate|eval|script|run|cdp|'
+                           r'dialog|upload|choose|toggle)(?:_|$)', re.I)
+# On a payment page code is a press unless every call in it is on these lists: a name the guard has not seen,
+# or one built at run time, may be the button.
+_LOOK_CALLS = {'goto_url', 'new_tab', 'wait_for_load', 'page_info', 'capture_screenshot', 'ensure_real_tab', 'js', 'print', 'len', 'str',
+               'int', 'float', 'bool', 'list', 'dict', 'set', 'tuple', 'sorted', 'enumerate', 'range', 'zip', 'min', 'max', 'sum', 'any', 'all',
+               'repr', 'isinstance', 'reversed'}
+_LOOK_METHODS = {'append', 'extend', 'get', 'items', 'keys', 'values', 'split', 'splitlines', 'strip', 'lstrip', 'rstrip', 'join', 'lower',
+                 'upper', 'title', 'replace', 'startswith', 'endswith', 'find', 'count', 'format', 'dumps', 'loads', 'sleep', 'time',
+                 'search', 'match', 'findall', 'group', 'sub', 'add', 'index', 'sort'}
+_JS_ACTS_RX = re.compile(r'click|submit|dispatch|press|fetch|xmlhttp|beacon|eval|function\s{0,8}\(\)\s{0,8}\{\s{0,8}\[|\]\s{0,8}\(|import|'
+                         r'location|open\s{0,8}\(|(?<![=!<>])=(?![=>])', re.I)
+CODE_LOOK_CAP = 50_000
 
 
-def _acts(tool: str, args: dict) -> bool:
+def only_looks(code: str) -> bool:
+    """True when browser code provably does nothing but navigate, read and print."""
+    if len(code) > CODE_LOOK_CAP or CLICK_RX.search(code):
+        return False
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.With, ast.Global)):
+            return False
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in _LOOK_CALLS:
+            return False                                       # print = click_at_xy
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and \
+                any(a.asname or a.name not in ('json', 're', 'time') for a in node.names):
+            return False
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in _LOOK_CALLS:
+                if func.id == 'js' and not (len(node.args) == 1 and isinstance(node.args[0], ast.Constant)
+                                            and isinstance(node.args[0].value, str) and not _JS_ACTS_RX.search(node.args[0].value)):
+                    return False
+            elif not (isinstance(func, ast.Attribute) and func.attr in _LOOK_METHODS):
+                return False
+    return True
+
+
+def _acts(tool: str, args: dict, strict: bool = False) -> bool:
+    """Whether the call presses, types or submits. ``strict`` (on a payment page): anything not known to only look."""
     base = tool_base(tool)
-    if DIRECT_ACT_RX.match(base):
-        return True
-    acts = bool(CLICK_RX.search('\n'.join(_strings(args, []))))
-    if base == 'computer_use':
-        acts = acts or str(args.get('action') or '').lower() in CU_CLICK_ACTIONS
-    return acts
+    if base == 'computer_use' or 'computer' in base:
+        return str(args.get('action') or '').lower() not in CU_LOOK_ACTIONS
+    code = args.get('code')
+    if isinstance(code, str) and (base == 'browser_exec' or not DIRECT_ACT_RX.search(base)):
+        return not only_looks(code) if strict else bool(CLICK_RX.search(code))
+    return bool(DIRECT_ACT_RX.search(base)) or bool(CLICK_RX.search('\n'.join(_strings(args, []))))
 
 
 def pay_click(book, tool: str, args: dict, sid):
@@ -871,15 +925,17 @@ def pay_click(book, tool: str, args: dict, sid):
         return None
     texts = _strings(args, [])
     joined = '\n'.join(texts)
-    direct = bool(DIRECT_ACT_RX.match(tool_base(tool)))
-    if not _acts(tool, args):
+    base = tool_base(tool)
+    direct = base != 'browser_exec' and bool(DIRECT_ACT_RX.search(base))
+    pay, seen = book.page_state(sid) if book is not None else (None, False)
+    named = any(is_pay_page(_clean(u)) for t in texts for u in URL_RX.findall(t)) or \
+        bool(re.search(r'(checkout|buy|billing|pay)\.stripe\.com|paypal\.com/checkout', joined, re.I))
+    if not _acts(tool, args, strict=bool(pay or named)):
         return None
     if PAY_LABEL_RX.search(joined):
         return 'pay_label_in_call'
-    if any(is_pay_page(_clean(u)) for t in texts for u in URL_RX.findall(t)) or \
-            re.search(r'(checkout|buy|billing|pay)\.stripe\.com|paypal\.com/checkout', joined, re.I):
+    if named:
         return 'pay_page_in_call'
-    pay, seen = book.page_state(sid) if book is not None else (None, False)
     if pay:
         return 'direct_click_on_pay_page' if direct else 'click_on_pay_page'
     if seen:
@@ -896,15 +952,83 @@ def pay_click(book, tool: str, args: dict, sid):
 # has no renderer-boundary hook, so the policy is by host and, in a tainted enforce reply, by removing
 # every non-owned reference from plain text (safe_plain_text). Removal notices never name a host.
 _REF = r'(?:https?:)?//[^\s)>"\']+'
-IMAGE_RX = re.compile(r'!\[[^\]]{0,500}\]\(\s*<?(' + _REF + r')>?(?:\s+["\'][^)]*["\'])?\s*\)|'
-                      r'<img\b[^>]*?\bsrc\s*=\s*["\']?(' + _REF + r')', re.I)
-REF_IMAGE_RX = re.compile(r'!\[[^\]]{0,500}\]\[([^\]]+)\]')
-REF_DEF_RX = re.compile(r'^\s*\[([^\]]+)\]:\s*<?((?:https?:)?//\S+?)>?\s*$', re.M)
-MEDIA_TAG_RX = re.compile(r'<(?:img|source|video|audio|track|iframe|embed|object|image|input|link|picture|use|frame)\b[^>]*>',
-                          re.I | re.S)
+_IMAGE_OPEN_RX = re.compile(r'!\[[^\]]{0,500}\](?=[(\[])')
+_IMAGE_URL_RX = re.compile(r'\(\s{0,200}<?(' + _REF + r')', re.I)
+REF_DEF_RX = re.compile(r'^[^\S\n]{0,200}\[([^\]\n]{1,500})\]:[^\S\n]{0,200}<?((?:https?:)?//\S+?)>?[^\S\n]{0,200}$', re.M)
+MEDIA_OPEN_RX = re.compile(r'<(?:img|source|video|audio|track|iframe|embed|object|image|input|link|picture|use|frame)\b', re.I)
+
+
+class _Next:
+    """The next place a closing character stands. Asked in order, it reads the text once however often it is asked."""
+
+    def __init__(self, text: str, mark: str):
+        self.text, self.mark, self.at = text, mark, -2
+
+    def after(self, pos: int) -> int:
+        """Index at or after ``pos``, or -1 when there is none left."""
+        if self.at != -1 and self.at < pos:
+            self.at = self.text.find(self.mark, pos)
+        return self.at
+
+
+def media_tags(text: str):
+    """(start, end) of every tag a client loads something for."""
+    close, at = _Next(text, '>'), 0
+    while True:
+        m = MEDIA_OPEN_RX.search(text, at)
+        end = close.after(m.end()) if m else -1
+        if end < 0:
+            return
+        yield m.start(), end + 1
+        at = end + 1
+
+
+def markdown_images(text: str):
+    """(start, end, address or None, reference label or None) of every markdown image."""
+    close = {'(': _Next(text, ')'), '[': _Next(text, ']')}
+    for m in _IMAGE_OPEN_RX.finditer(text):
+        kind = text[m.end()]
+        end = close[kind].after(m.end())
+        if end < 0:
+            continue
+        if kind == '[':
+            yield m.start(), end + 1, None, text[m.end() + 1:min(end, m.end() + 501)]
+        else:
+            url = _IMAGE_URL_RX.match(text, m.end())
+            yield m.start(), end + 1, url.group(1) if url else None, None
+
+
+def _without(text: str, opens, close: str, put: str) -> str:
+    """Every stretch from ``opens`` to the next ``close`` replaced by ``put``, in one pass."""
+    out, at, ends = [], 0, _Next(text, close)
+    for m in opens.finditer(text):
+        if m.start() < at:
+            continue
+        end = ends.after(m.end())
+        if end < 0:
+            break
+        out += [text[at:m.start()], put]
+        at = end + 1
+    out.append(text[at:])
+    return ''.join(out)
+
+
+_TAG_OPEN_RX = re.compile(r'<[A-Za-z!/?]')
+_CSS_OPEN_RX = re.compile(r'url\(', re.I)
+_IMG_LINK_RX = re.compile(r'!\[[^\]]{0,500}\]\(')
+_IMG_REF_RX = re.compile(r'!\[[^\]]{0,500}\]\[')
+
+
+def has_markup(text: str) -> bool:
+    """A tag, a markdown image or a CSS url( that a client may act on."""
+    tag = _TAG_OPEN_RX.search(text)
+    return bool((tag and text.find('>', tag.end()) >= 0) or _CSS_OPEN_RX.search(text) or _MD_IMAGE_RX.search(text))
+
+
+_MD_IMAGE_RX = re.compile(r'!\[[^\]]{0,2000}\]\s{0,20}[(\[]')
 MEDIA_ATTR_RX = re.compile(r'\b(?:src|srcset|poster|data|href|xlink:href|background|lowsrc|dynsrc)\s*=\s*'
                            r'(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))', re.I)
-CSS_URL_RX = re.compile(r'url\(\s*["\']?(' + _REF + r')["\']?\s*\)', re.I)
+CSS_URL_RX = re.compile(r'url\(\s{0,200}["\']?(' + _REF + r')["\']?\s{0,200}\)', re.I)
 ANY_REF_RX = re.compile(r'(?:https?:)?//[^\s\'"<>`\\|^{}()]+', re.I)
 # bare host names that chat clients auto-link (and preview). Fixed web TLD list; file-name
 # extensions (py, md, js, json, yaml, sh, txt, ...) are deliberately not on it.
@@ -927,17 +1051,18 @@ def reply_media(text: str) -> list:
     """[(matched span, url)] for every resource the reply would make a client fetch."""
     if not isinstance(text, str) or '//' not in text:
         return []
-    out = [(m.group(0), _abs(m.group(1) or m.group(2))) for m in IMAGE_RX.finditer(text)]
     defs = {k.lower(): _abs(v) for k, v in REF_DEF_RX.findall(text)}
-    for m in REF_IMAGE_RX.finditer(text):
-        url = defs.get(m.group(1).lower())
-        if url:
-            out.append((m.group(0), url))
-    for tag in MEDIA_TAG_RX.finditer(text):
-        for attr in MEDIA_ATTR_RX.finditer(tag.group(0)):
+    out = []
+    for start, end, url, label in markdown_images(text):
+        found = _abs(url) if url else defs.get((label or '').lower())
+        if found:
+            out.append((text[start:end], found))
+    for start, end in media_tags(text):
+        tag = text[start:end]
+        for attr in MEDIA_ATTR_RX.finditer(tag):
             value = next(v for v in attr.groups() if v is not None)
             for u in ANY_REF_RX.findall(value):
-                out.append((tag.group(0), _abs(u)))
+                out.append((tag, _abs(u)))
     for m in CSS_URL_RX.finditer(text):
         out.append((m.group(0), _abs(m.group(1))))
     return out
@@ -964,7 +1089,6 @@ BARE_NAME_RX = re.compile(r'(?<![\w@.\-/:%])(' + _LABEL + r'(?:\.' + _LABEL + r'
 BARE_LEGACY_RX = re.compile(r'(?<![\w@.\-/:%])(' + _LABEL + r'(?:\.' + _LABEL + r')+)(?![\w-])(?!\.[a-z0-9])'
                             r'''((?:[/?#:][^\s'"<>`\\|^{})\]]*)?)''', re.I)
 _BARE_TLD_SET = frozenset(BARE_TLDS.split('|'))
-MARKUP_RX = re.compile(r'<[A-Za-z!/?][^>]*>|!\[[^\]]*\]\s*[(\[]|url\(', re.I)
 _NOBOOK = None
 
 
@@ -1017,7 +1141,7 @@ def reply_tokens(text: str) -> list:
 
 def _bare_readings(text: str) -> list:
     """[(start, end, url)] for each maximal bare host name in text that is a reference."""
-    found = []
+    found = {}                         # in order, each once
     for rx in (BARE_NAME_RX, BARE_LEGACY_RX):   # maximal reading plus the legacy-bounded reading
         for m in rx.finditer(text):
             if not _bare_is_ref(m.group(1)):
@@ -1025,9 +1149,8 @@ def _bare_readings(text: str) -> list:
             span = _clean(m.group(0))
             name = m.group(1)
             item = (m.start(), m.start() + len(span), 'https://' + name + span[len(name):])
-            if item not in found:
-                found.append(item)
-    return found
+            found[item] = None
+    return list(found)
 
 
 def reply_refs(text: str) -> list:
@@ -1073,7 +1196,7 @@ def reply_residue(text: str) -> bool:
     tainted finding under the one reader (reply_tokens / _token_finding)."""
     if not isinstance(text, str):
         return True
-    if MARKUP_RX.search(text):
+    if has_markup(text):
         return True
     return any(_token_finding(None, '', urls) for _s, _e, _span, urls in reply_tokens(text))
 
@@ -1104,7 +1227,7 @@ def judge_reply(book: EgressBook, sid, text: str, tainted: bool = False) -> list
             seen.add(span)
             out.append({'span': span, 'tier': found[0], 'reason': found[1], 'host': found[2],
                         'host_sha': _sha(found[2])})
-        if not out and isinstance(text, str) and MARKUP_RX.search(text):
+        if not out and isinstance(text, str) and has_markup(text):
             out.append({'span': '', 'tier': 'link', 'reason': 'reply_residue', 'host': '', 'host_sha': _sha('')})
     return out
 
@@ -1121,10 +1244,10 @@ def safe_plain_text(text: str) -> str:
     and CSS url() goes, and every URL or //host reference to a host that is not ours is replaced by a
     fixed notice (research and local hosts included). Notices never name a host."""
     text = text if isinstance(text, str) else ''
-    text = re.sub(r'!\[[^\]]{0,500}\]\([^)]*\)', REMOVED, text)
-    text = re.sub(r'!\[[^\]]{0,500}\]\[[^\]]*\]', REMOVED, text)
-    text = re.sub(r'url\([^)]*\)', REMOVED, text, flags=re.I)
-    text = re.sub(r'<[A-Za-z!/?][^>]*>', '', text, flags=re.S)
+    text = _without(text, _IMG_LINK_RX, ')', REMOVED)
+    text = _without(text, _IMG_REF_RX, ']', REMOVED)
+    text = _without(text, _CSS_OPEN_RX, ')', REMOVED)
+    text = _without(text, _TAG_OPEN_RX, '>', '')
     # the same reader and verdict as judge_reply/reply_residue. A token is removed WHOLE
     # (full length, not the short reading) when any of its readings is not ours or carries data.
     parts, at = [], 0

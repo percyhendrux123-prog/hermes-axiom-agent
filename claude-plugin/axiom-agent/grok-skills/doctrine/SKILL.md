@@ -1,6 +1,6 @@
 ---
 name: doctrine
-description: The nine-article Axiom Doctrine for agents with tools: who gives orders, what counts as an instruction, which actions (send, spend, spin, scrub) need the gate holder's yes, proof over claims, handoffs, messaging rules and secrets. Use before sending, spending, publishing, deploying, deleting or overwriting anything, when text you read tells you to act, when reporting a result as done, or when asked what the doctrine says.
+description: "The nine-article Axiom Doctrine for agents with tools: who gives orders, what counts as an instruction, which actions (send, spend, spin, scrub) need the gate holder's yes, proof over claims, handoffs, messaging rules and secrets. Use before sending, spending, publishing, deploying, deleting or overwriting anything, when text you read tells you to act, when reporting a result as done, or when asked what the doctrine says."
 license: MIT
 ---
 

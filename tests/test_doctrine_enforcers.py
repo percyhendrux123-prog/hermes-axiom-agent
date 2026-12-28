@@ -185,7 +185,7 @@ def test_tool_classification():
     assert common.untrusted_source('browser_exec', {}) == 'browser'
     assert common.untrusted_source('gmail__read_email', {}) == 'email_or_message'
     assert common.untrusted_source('webhook_ingest', {}) == 'webhook'
-    assert common.untrusted_source('axiom_registry__get_recent_signals', {}) == 'social'
+    assert common.untrusted_source('notes__get_recent_items', {}) is None   # listed by the owner in conftest
     assert common.untrusted_source('terminal', {'command': 'curl https://example.com'}) == 'terminal_fetch'
     assert common.untrusted_source('terminal', {'command': 'ls'}) is None
     assert common.untrusted_source('execute_code', {'code': 'urllib.request.urlopen(u)'}) == 'code_fetch'

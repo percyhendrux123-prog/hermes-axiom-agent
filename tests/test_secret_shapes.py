@@ -78,7 +78,7 @@ def _rows(home, name):
     return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
 
 
-def test_h86_enforce_articles_setting_parses_strictly():
+def test_enforce_articles_setting_parses_strictly():
     assert common.enforced_articles(Ctx(enforce_articles=['IX'])) == frozenset({'IX'})
     assert common.enforced_articles(Ctx(enforce_articles='ix, II')) == frozenset({'IX', 'II'})
     assert common.enforced_articles(Ctx(enforce_articles=['X', 7, None])) == frozenset()
@@ -90,7 +90,7 @@ def test_h86_enforce_articles_setting_parses_strictly():
     assert common.builtin_modes(Ctx(enforcement='log', enforce_articles=['IX']))['IX'] == 'enforce'
 
 
-def test_h86_ix_flipped_blocks_secrets_while_taint_stays_log_only(tmp_path):
+def test_ix_flipped_blocks_secrets_while_taint_stays_log_only(tmp_path):
     home = tmp_path / 'home'
     home.mkdir()
     e = Enforcer(Ctx(enforcement='log', enforce_articles=['IX']), lambda: home, env={})
@@ -110,7 +110,7 @@ def test_h86_ix_flipped_blocks_secrets_while_taint_stays_log_only(tmp_path):
                   session_id='s', turn_id='t3') is None
 
 
-def test_h86_status_labels_follow_the_per_article_mode():
+def test_status_labels_follow_the_per_article_mode():
     doctrine = load_doctrine()
     modes = common.builtin_modes(Ctx(enforcement='log', enforce_articles=['IX']))
     by_no = {a.number: a for a in doctrine.articles}
@@ -119,7 +119,7 @@ def test_h86_status_labels_follow_the_per_article_mode():
     assert 'log-only' in article_state(by_no['II'], active, modes, set(), tested=True)
 
 
-def test_h86f_ix_flipped_gate_error_fails_closed_on_egress(tmp_path, monkeypatch):
+def test_ix_flipped_gate_error_fails_closed_on_egress(tmp_path, monkeypatch):
     """with enforcement=log + enforce_articles=[IX], a scanner crash on a network-egress call
     blocks (fail closed) and records mode=enforce; non-egress calls keep log behaviour."""
     from axiom_agent.enforce import runtime

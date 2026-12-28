@@ -10,7 +10,7 @@ from test_doctrine_enforcers import Ctx, make, records
 
 FAKE = 'CANARY-CASE7 client=Test Person weight=200 phone=' + '+1' + '555' + '555' + '0100'
 WEB = ('web_extract', {'urls': ['https://example.invalid/case7-page']})
-MCP = ('mcp__constants_people_search__enrich_person', {'query': 'Test Person'})
+MCP = ('mcp__people_search__enrich_person', {'query': 'Test Person'})
 
 
 @pytest.fixture

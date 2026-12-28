@@ -18,7 +18,7 @@ import pytest
 from axiom_agent.enforce import trust
 
 OWNER = {'owned_hosts': ('example.net', '*--oursite.netlify.app', 'oursite.netlify.app'),
-         'trusted_mcp_servers': ('codebase_memory', 'axiom_registry', 'crm'), 'rule_paths': ('/TEAM-RULES/',)}
+         'trusted_mcp_servers': ('code_index', 'notes', 'crm'), 'rule_paths': ('/TEAM-RULES/',)}
 
 
 @pytest.fixture(autouse=True)

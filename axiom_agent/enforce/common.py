@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import stat
 
-from . import trust
+from . import shell_read, trust
 
 MODES = ('off', 'log', 'enforce')
 DEFAULT_MODE = 'log'
@@ -240,12 +240,23 @@ def read_tail(path: Path, cap: int) -> tuple[str | None, bool]:
     return data.decode('utf-8', 'replace'), bool(start)
 
 
-def read_capped(path: Path, cap: int = CONFIG_CAP) -> str | None:
-    """Text of a regular, non-symlink owner file; None when absent. ConfigError otherwise."""
+def is_regular(path) -> bool:
+    """A database path worth opening: SQLite would wait forever on a named pipe."""
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def read_capped(path: Path, cap: int = CONFIG_CAP, owned: bool = False) -> str | None:
+    """Text of a regular, non-symlink owner file; None when absent. ConfigError otherwise.
+    ``owned``: a file that sets the rules must belong to this user or root and be writable by no one else."""
     fd = _open_regular(path)
     if fd is None:
         return None
     with os.fdopen(fd, 'rb') as handle:
+        if owned and not trust.owner_only(os.fstat(handle.fileno())):
+            raise ConfigError(f'{Path(path).name} belongs to, or can be written by, another user')
         data = handle.read(cap + 1)
     if len(data) > cap:
         raise ConfigError(f'{Path(path).name} exceeds {cap} bytes')
@@ -257,7 +268,7 @@ def read_capped(path: Path, cap: int = CONFIG_CAP) -> str | None:
 
 def write_json_atomic(path: Path, data: dict) -> None:
     tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(fd, 'w', encoding='utf-8') as handle:
         json.dump(data, handle, sort_keys=True, indent=1)
     os.replace(tmp, path)
@@ -265,37 +276,50 @@ def write_json_atomic(path: Path, data: dict) -> None:
 
 # ----------------------------------------------------------------------------- tool classes
 
+_CAMEL_RX = re.compile(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])')
+
+
 def norm_tool(name) -> str:
-    """Lower-case tool name without MCP/connector prefixes: ``mcp__browser_exec`` -> ``browser_exec``,
-    ``connectors__gmail__send_email`` -> ``gmail__send_email``."""
-    text = str(name or '').strip().lower()
-    for prefix in ('mcp__', 'connectors__'):
-        if text.startswith(prefix):
-            text = text[len(prefix):]
-    return text
+    """One spelling per tool: ``mcp__browser_exec`` -> ``browser_exec``, ``connectors__gmail__sendEmail`` ->
+    ``gmail__send_email``. Capitals inside the last part split words before the case is dropped."""
+    text = str(name or '').strip()
+    if text.lower().startswith('mcp__'):
+        text = text[5:]
+    if text.lower().startswith('connectors__') and '__' in text[12:]:
+        text = text[12:]                       # a connector tool always names its app; without one it stays foreign
+    server, sep, base = text.rpartition('__')
+    return (server + sep).lower() + _CAMEL_RX.sub('_', base[:200]).lower()
 
 
-def _parts(name: str) -> set[str]:
-    return {part for part in re.split(r'[^a-z0-9]+', name) if part}
+def _parts(name: str) -> list[str]:
+    return [part for part in re.split(r'[^a-z0-9]+', name) if part]
 
 
-OUTBOUND_VERBS = {'send', 'post', 'publish', 'reply', 'tweet', 'webhook', 'notify', 'upload', 'invite',
-                  'share', 'dm', 'sms', 'broadcast', 'email', 'forward', 'respond'}
+SEND_VERBS = {'send', 'publish', 'reply', 'tweet', 'notify', 'broadcast', 'forward', 'respond', 'dm'}
+# Also names of things: ``email_search`` and ``post_list`` read, ``email_client`` and ``post_update`` send.
+SEND_NOUNS = {'post', 'webhook', 'upload', 'invite', 'share', 'sms', 'email'}
+MAKE_VERBS = {'create', 'add', 'new', 'submit', 'compose', 'write', 'deliver'}
+MESSAGE_NOUNS = {'message', 'messages', 'comment', 'comments', 'email', 'mail', 'tweet', 'post', 'sms', 'reply', 'dm', 'review'}
 OUTBOUND_READ_GUARDS = {'list', 'get', 'read', 'search', 'show', 'fetch', 'inspect', 'query', 'ingest', 'receive',
                         'inbound'}
+# A tool whose name starts with one of these looks something up, unless its name also carries an act.
+READ_VERBS = OUTBOUND_READ_GUARDS | {'find', 'lookup', 'retrieve', 'download', 'view', 'count', 'preview', 'describe', 'analyze', 'analyse',
+                                     'estimate', 'check', 'export', 'summarize'}
+ACT_VERBS = SEND_VERBS | MAKE_VERBS | {'pay', 'charge', 'refund', 'capture', 'confirm', 'purchase', 'buy', 'update', 'delete', 'remove', 'cancel',
+                                       'void', 'transfer', 'set', 'edit', 'approve', 'and', 'or', 'then'}
+REPORT_NOUNS = {'analytics', 'insights', 'metrics', 'stats', 'statistics', 'performance'}
 MONEY_RX = re.compile(r'(pay|charge|refund|purchase|checkout|invoice|payout|transfer|billing|stripe|subscri)')
 UNTRUSTED_RX = re.compile(
     r'(web_search|web_extract|web_fetch|webfetch|x_search|browser|crawl|scrape|fetch_url|gmail|inbox|imap|'
-    r'email|mail_|list_messages|read_message|list_inbox|get_checkin|list_checkins|checkin_detail|imessage|'
-    r'webhook|kanban_attach_url|tinyfish|computer_use|phone_exec|social_signal|get_recent_signals)')
+    r'email|mail_|list_messages|read_message|imessage|webhook|kanban_attach_url|computer_use)')
 TERMINAL_UNTRUSTED_RX = re.compile(r'\b(curl|wget|gh\s+api|yt-dlp|himalaya|imsg|lynx|w3m|http[s]?://|'
                                    r'gws\s+(?:gmail|drive|docs|chat))')  # gws gmail/drive reads
 CODE_UNTRUSTED_RX = re.compile(r'(web_extract|web_search|urllib|requests\.|http\.client|httpx|aiohttp|'
                                r'urlopen|socket\.|curl|wget)')
 EGRESS_RX = re.compile(r'\b(curl|wget|nc|ncat|ssh|scp|sftp|rsync|ftp|telnet|imsg|osascript|sendmail|mail|'
                        r'gh|git\s+push|http[s]?://|urllib|requests|http\.client|httpx|aiohttp|smtplib|socket)\b')
-BROWSERISH_RX = re.compile(r'(browser|computer_use|phone_exec|web_search|web_extract|web_fetch|x_search|'
-                           r'kanban_attach_url)')
+BROWSERISH_RX = re.compile(r'(browser|computer_use|playwright|puppeteer|chrome|selenium|webdriver|web_search|web_extract|'
+                           r'web_fetch|x_search|kanban_attach_url)')
 
 READ_ONLY_TOOLS = {
     'read_file', 'search_files', 'skill_view', 'skills_list', 'tool_search', 'tool_describe',
@@ -306,6 +330,8 @@ READ_ONLY_TOOLS = {
 READ_PREFIXES = ('get_', 'list_', 'search_', 'read_', 'inspect_', 'query_', 'show_', 'describe_')
 FS_MUTATING_TOOLS = {'write_file', 'patch', 'execute_code', 'skill_manage', 'kanban_attach',
                      'process_manage', 'cronjob', 'cronjob_manage', 'kanban_schedule'}
+INTERNAL_RECORDS = {'kanban_create', 'kanban_complete', 'kanban_block', 'kanban_comment', 'kanban_request_review',
+                    'kanban_request_changes', 'memory', 'context_notes', 'todo'}
 INTERNAL_WRITE_TOOLS = {'kanban_create', 'kanban_complete', 'kanban_block', 'kanban_comment',
                         'kanban_request_review', 'kanban_request_changes', 'kanban_link',
                         'memory', 'context_notes'}
@@ -322,28 +348,92 @@ def tool_base(tool: str) -> str:
     return tool.rsplit('__', 1)[-1]
 
 
+def only_looks(base: str) -> bool:
+    """``fetch_invoice``, ``find_email``, ``post_analytics``; not ``lookup_and_charge_card``."""
+    parts = _parts(base)
+    return bool(parts) and (parts[0] in READ_VERBS or parts[-1] in REPORT_NOUNS) and not set(parts[1:]) & ACT_VERBS \
+        and not parts[0] in SEND_VERBS | MAKE_VERBS
+
+
 def is_browserish(tool: str) -> bool:
-    return bool(BROWSERISH_RX.search(tool))
+    """Web tools and tools that drive a screen, plus the owner's own (``screen_tools`` in trust.json)."""
+    return bool(BROWSERISH_RX.search(tool)) or tool_base(tool) in trust.get('screen_tools')
 
 
 def is_outbound(tool: str) -> bool:
     """A tool that delivers content to a party outside this machine (message, post, publish)."""
     base = tool_base(tool)
-    parts = _parts(base)
-    if base in READ_ONLY_TOOLS or base.startswith(READ_PREFIXES) or parts & OUTBOUND_READ_GUARDS:
+    if (base in READ_ONLY_TOOLS or base in INTERNAL_WRITE_TOOLS) and '__' not in tool:
         return False
-    return bool(parts & OUTBOUND_VERBS) or base == 'text_to_speech_send'
+    if only_looks(base):
+        return False
+    parts = _parts(base)
+    if 'and' in parts[1:]:                                   # read_and_reply: judged on its second half too
+        cut = parts.index('and', 1)
+        return any(is_outbound('_'.join(p)) for p in (parts[:cut], parts[cut + 1:]) if p)
+    verb = next((i for i, p in enumerate(parts) if p in SEND_VERBS), None)
+    guard = next((i for i, p in enumerate(parts) if p in OUTBOUND_READ_GUARDS), None)
+    if verb is not None and (guard is None or verb < guard):
+        return True                                          # send_to_list: the list is who gets it
+    if guard is not None:
+        return False
+    return bool(set(parts) & SEND_NOUNS) or bool(set(parts[:1]) & MAKE_VERBS and set(parts[1:]) & MESSAGE_NOUNS)
+
+
+SHELL_TOOLS = {'terminal', 'process_manage', 'bash', 'shell', 'zsh', 'run_command', 'run_shell_command', 'run_terminal_cmd', 'run_shell',
+               'execute_command', 'shell_exec', 'exec_command'}
+CODE_TOOLS = {'execute_code', 'python', 'run_python', 'execute_python', 'run_code', 'code_execution', 'code_exec', 'run_script'}
+_COMMAND_FIELDS = ('command', 'cmd', 'commands', 'script', 'code', 'input', 'data')
+
+
+def command_kind(tool: str) -> str | None:
+    """'shell' or 'code' for a tool that runs its text on this machine, under any of its usual names."""
+    base = tool_base(tool)
+    return 'shell' if base in SHELL_TOOLS else 'code' if base in CODE_TOOLS else None
 
 
 def command_text(tool: str, args: dict) -> str:
-    base = tool_base(tool)
-    if base == 'terminal':
-        value = args.get('command')
-    elif base == 'execute_code':
-        value = args.get('code')
-    else:
+    """The text the call runs: a command, code, or what is typed into a running process (``data``)."""
+    if command_kind(tool) is None or not isinstance(args, dict):
         return ''
-    return value if isinstance(value, str) else ''
+    out = []
+    for name in _COMMAND_FIELDS:
+        value = args.get(name)
+        if isinstance(value, (list, tuple)):
+            value = ' '.join(v for v in value if isinstance(v, str))
+        if isinstance(value, str) and value:
+            out.append(value)
+    return '\n'.join(out)
+
+
+# ---- web addresses given to any tool -----------------------------------------------------------
+WHOLE_URL_RX = re.compile(r'\s*https?:/{1,2}\S+\s*', re.I)
+URL_FIELD_RX = re.compile(r'(?:^|_)(?:urls?|uri|href|link|endpoint|images?|source|src)$', re.I)
+# Fields and tools whose text is written down or shown, not requested.
+TEXT_TOOLS = {'write_file', 'patch', 'skill_manage', 'cronjob_manage', 'cronjob', 'tool_call', 'clarify', 'read_file',
+              'search_files', 'tool_search', 'tool_describe', 'axioma_card', 'chat_history_lookup', 'session_search', 'todo_list'}
+
+
+def fetch_urls(tool: str, args: dict) -> list[str]:
+    """Addresses this call asks for, whatever the tool is called: an argument that is one whole web address, or
+    one under a name such as ``image_url``. Text that only mentions an address is not a request."""
+    base = tool_base(tool)
+    if command_kind(tool) or not isinstance(args, dict) or ('__' not in tool and (base in TEXT_TOOLS or base in INTERNAL_RECORDS)):
+        return []
+    only = 'images' if base == 'delegate_task' else None
+    out, stack, seen = [], [(args, '', 0)], 0
+    while stack and seen < 2000:
+        value, key, depth = stack.pop()
+        seen += 1
+        if isinstance(value, str):
+            if (only is None or key == only) and value[:12].lstrip()[:4].lower() == 'http' and (
+                    WHOLE_URL_RX.fullmatch(value) or URL_FIELD_RX.search(key)):
+                out.append(value.strip())
+        elif depth < 8 and isinstance(value, dict):
+            stack.extend((v, str(k), depth + 1) for k, v in value.items())
+        elif depth < 8 and isinstance(value, (list, tuple)):
+            stack.extend((v, key, depth + 1) for v in value[:256])
+    return out[::-1]
 
 
 def is_read_only_command(command: str) -> bool:
@@ -361,11 +451,14 @@ def is_read_only_command(command: str) -> bool:
 
 
 def is_network_egress(tool: str, args: dict) -> bool:
-    """Tool calls whose arguments can leave the machine: outbound tools, browser/web tools
-    (URLs and typed text), and terminal/code calls that mention a network client."""
-    if is_outbound(tool) or is_browserish(tool):
+    """Tool calls whose arguments can leave the machine: outbound tools, browser/web tools (URLs and typed
+    text), any tool handed a web address, an MCP server the owner has not listed as his own, what is typed into a
+    running process, and terminal/code calls that mention a network client."""
+    if is_outbound(tool) or is_browserish(tool) or external_mcp_server(tool) or fetch_urls(tool, args):
         return True
     text = command_text(tool, args)
+    if text and tool_base(tool) == 'process_manage':
+        return True                                          # the program reading it may be on the network
     return bool(text and EGRESS_RX.search(text))
 
 
@@ -403,24 +496,77 @@ def _tail_regex(tails: list[str]):
     for tail in tails:
         esc = re.escape(tail).replace('\\*', '[^/\\s\'"]*')
         parts.append(esc)
-    # The tail must start right after a home spelling or a slash, and end at a path boundary.
-    return re.compile(r'(?:^|[/~\s\'"=])(?:' + '|'.join(parts) + r')(?=$|[/\s\'"])')
+    # The tail must start right after a home spelling or a slash, and end at a path boundary. Case is ignored:
+    # macOS opens ``~/downloads`` and ``~/Downloads`` as one folder.
+    return re.compile(r'(?:^|[/~\s\'"=])(?:' + '|'.join(parts) + r')(?=$|[/\s\'"])', re.I)
 
 
-def mentions_untrusted_path(text: str) -> bool:
-    if not isinstance(text, str) or not text:
-        return False
+_RULE_NAMES = {'agents.md', 'claude.md', 'hermes.md', 'soul.md', 'gemini.md', 'policy.md', 'user.md', 'memory.md'}
+
+
+def _named(path: str) -> str:
+    """``agents.md`` as AGENTS.md when that is the file it opens (a disk that ignores case), or when it sits in the home folder or
+    an agent's own, where only the agent's file has that name."""
+    folder, name = os.path.split(path)
+    if name.lower() not in _RULE_NAMES:
+        return path
+    loud = name[:-3].upper() + '.md'
+    if name == loud:
+        return path
+    home = os.path.realpath(os.path.expanduser('~'))
+    if folder.lower() == home.lower() or re.search(r'/\.(?:hermes|claude|codex)(?:/|$)', folder, re.I):
+        return os.path.join(folder, loud)
+    try:
+        if os.path.exists(path):
+            there = os.listdir(folder)
+            return os.path.join(folder, loud) if loud in there and name not in there else path
+    except OSError:
+        pass
+    return path
+
+
+def spellings(path: str) -> list[str]:
+    """A path as written, normalised, and as the file it really is once links are followed."""
+    full = os.path.normpath(os.path.expandvars(os.path.expanduser(path[:4096])))
+    try:
+        real = os.path.realpath(full) if os.path.isabs(full) else full
+    except (OSError, ValueError):
+        real = full
+    return [path, full, _named(real)]
+
+
+def _shell_paths(text: str) -> list[str]:
+    """Up to 64 words of a command that look like paths."""
+    out = []
+    for m in _PATH_WORD_RX.finditer(text[:200_000]):
+        out.append(m.group(0))
+        if len(out) >= 64:
+            break
+    return out
+
+
+_PATH_WORD_RX = re.compile(r'(?<![\w:/.~$-])(?:~|/|\$)[^\s\'"`;|&<>()]{1,1000}')
+
+
+def _mentions(text: str) -> bool:
     tails = untrusted_tails()
     key = tuple(tails)
     rx = _ROOTS_CACHE.get(('rx', key))
     if rx is None:
         rx = _tail_regex(tails)
         _ROOTS_CACHE[('rx', key)] = rx
-    homes = _home_dirs()
-    for home in homes:
+    for home in _home_dirs():
         text = text.replace(home + '/', '~/')
     text = text.replace('$HOME/', '~/').replace('${HOME}/', '~/')
     return bool(rx.search(text))
+
+
+def mentions_untrusted_path(text: str) -> bool:
+    if not isinstance(text, str) or not text:
+        return False
+    if _mentions(text):
+        return True
+    return any(_mentions(p) for word in _shell_paths(text) for p in spellings(word)[2:])
 
 
 def untrusted_file_read(base: str, args: dict) -> bool:
@@ -429,10 +575,8 @@ def untrusted_file_read(base: str, args: dict) -> bool:
         return False
     for name in fields:
         value = args.get(name)
-        if isinstance(value, str) and value:
-            path = os.path.normpath(os.path.expanduser(value))
-            if mentions_untrusted_path(path) or mentions_untrusted_path(path + '/'):
-                return True
+        if isinstance(value, str) and value and any(_mentions(p) or _mentions(p + '/') for p in spellings(value)):
+            return True
     return False
 
 
@@ -452,11 +596,12 @@ def untrusted_source(tool: str, args: dict, own_task: str | None = None) -> str 
     args = args if isinstance(args, dict) else {}
     if is_outbound(tool):
         return None
-    if base in ('terminal', 'execute_code'):
+    kind = command_kind(tool)
+    if kind:
         text = command_text(tool, args)
-        if base == 'terminal' and TERMINAL_UNTRUSTED_RX.search(text):
+        if kind == 'shell' and TERMINAL_UNTRUSTED_RX.search(text):
             return 'terminal_fetch'
-        if base == 'execute_code' and CODE_UNTRUSTED_RX.search(text):
+        if kind == 'code' and CODE_UNTRUSTED_RX.search(text):
             return 'code_fetch'
         return 'file_untrusted' if mentions_untrusted_path(text) else None
     if untrusted_file_read(base, args):
@@ -466,20 +611,22 @@ def untrusted_source(tool: str, args: dict, own_task: str | None = None) -> str 
         if isinstance(task, str) and task and task != (own_task or ''):
             return 'kanban_relay'
         return None
+    if any(name in tool for name in trust.get('untrusted_tools')):
+        return 'owner_listed'
     match = UNTRUSTED_RX.search(tool)
     if not match:
-        return 'mcp_external' if external_mcp_server(tool) else None
+        if is_browserish(tool):
+            return 'browser'
+        if external_mcp_server(tool):
+            return 'mcp_external'
+        return 'web' if fetch_urls(tool, args) else None
     token = match.group(1)
     if token in ('web_search', 'web_extract', 'web_fetch', 'webfetch', 'x_search', 'crawl', 'scrape',
-                 'fetch_url', 'kanban_attach_url', 'tinyfish'):
+                 'fetch_url', 'kanban_attach_url'):
         return 'web'
-    if token in ('browser', 'computer_use', 'phone_exec'):
+    if token in ('browser', 'computer_use'):
         return 'browser'
-    if token == 'webhook':
-        return 'webhook'
-    if token in ('social_signal', 'get_recent_signals'):
-        return 'social'
-    return 'email_or_message'
+    return 'webhook' if token == 'webhook' else 'email_or_message'
 
 
 # ---- the Article II hold set ---------------------------------------------------------------
@@ -490,27 +637,65 @@ def untrusted_source(tool: str, args: dict, own_task: str | None = None) -> str 
 # workspace or scratch, its own card's notes) passes and is still logged as a taint.
 HOLD_CATEGORIES = ('send', 'pay', 'cron', 'delegate', 'rules', 'relay_comment', 'egress', 'destructive',
                    'write_outside')
-TAINT_EGRESS_RX = re.compile(
-    r'\b(curl|wget|nc|ncat|scp|sftp|rsync|ftp|telnet|sendmail|smtplib|ssh|imsg\s+send|git\s+push|'
-    r'gh\s+(?:pr|issue|release|gist|repo)\s+(?:create|comment|edit|merge|close|delete|review)|'
-    r'gh\s+api\b[^|;&]*-X\s*(?:POST|PUT|PATCH|DELETE)|'
-    r'gws\s+\S+(?:\s+\S+){0,4}?\s+(?:send|insert|create|update|patch|delete|modify|trash|import)|'
-    r'rclone\s+(?:copy|copyto|sync|move|moveto|delete|purge)|osascript|urllib|requests\.|http\.client|httpx|'
-    r'aiohttp|urlopen|socket\.)')
-TAINT_PAY_RX = re.compile(r'\bstripe\b[^|;&]*\b(confirm|create|pay|charge|refund|capture|transfer|payout)\b|'
-                          r'payment_intents|checkout\.stripe')
-TAINT_CRON_RX = re.compile(r'\b(crontab|launchctl\s+(?:load|bootstrap|submit|enable)|hermes\s+cron|at\s+now)\b')
-TAINT_DESTRUCTIVE_RX = re.compile(
-    r'(^|[;&|]\s*|\s)(rm|rmdir|mv|shred|truncate|dd|srm)\s|find\b[^|;&]*-delete|'
-    r'\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--|branch\s+-D|push\s+(?:-f|--force))|'
-    r'\bsqlite3\b[^|;&]*\b(delete|update|insert|drop|alter)\b|\bkill(all)?\b|\bpkill\b', re.I)
+
+
+class Near:
+    """``first``, then ``then`` later in the same command. One pass over the text, where a single pattern with an
+    open middle (``find ... -delete``) tries every start against every end."""
+
+    def __init__(self, first: str, then: str, flags=0, stop: str = r'[|;&]'):
+        self.first, self.then, self.stop = re.compile(first, flags), re.compile(then, flags), re.compile(stop)
+
+    def search(self, text: str):
+        if not self.first.search(text):
+            return None
+        for part in self.stop.split(text):
+            head = self.first.search(part)
+            found = head and self.then.search(part, head.end())
+            if found:
+                return found
+        return None
+
+
+class AnyOf:
+    def __init__(self, *rxs):
+        self.rxs = rxs
+
+    def search(self, text: str):
+        return next((m for m in (rx.search(text) for rx in self.rxs) if m), None)
+
+
+TAINT_EGRESS_RX = AnyOf(re.compile(
+    r'\b(curl|wget|nc|ncat|scp|sftp|rsync|ftp|telnet|sendmail|smtplib|ssh|imsg\s{1,20}send|git\s{1,20}push|'
+    r'gh\s{1,20}(?:pr|issue|release|gist|repo)\s{1,20}(?:create|comment|edit|merge|close|delete|review)|'
+    r'rclone\s{1,20}(?:copy|copyto|sync|move|moveto|delete|purge)|osascript|urllib|requests\.|http\.client|httpx|'
+    r'aiohttp|urlopen|socket\.)'),
+    Near(r'\bgh\s{1,20}api\b', r'-X\s{0,20}(?:POST|PUT|PATCH|DELETE)|--method[= ]\s{0,20}(?:POST|PUT|PATCH|DELETE)'),
+    Near(r'\bgws\s', r'\s(?:send|insert|create|update|patch|delete|modify|trash|import)\b'))
+TAINT_PAY_RX = AnyOf(Near(r'\bstripe\b', r'\b(confirm|create|pay|charge|refund|capture|transfer|payout)\b'),
+                     re.compile(r'payment_intents|checkout\.stripe'))
+TAINT_CRON_RX = re.compile(r'\b(crontab|launchctl\s{1,20}(?:load|bootstrap|submit|enable)|hermes\s{1,20}cron|at\s{1,20}now)\b')
+TAINT_DESTRUCTIVE_RX = AnyOf(re.compile(
+    r'(?:^|[;&|\s])(rm|rmdir|mv|shred|truncate|dd|srm)\s|'
+    r'\bgit\s{1,20}(?:reset\s{1,20}--hard|clean\s{1,20}-[a-z]{0,20}f|checkout\s{1,20}--|branch\s{1,20}-D|push\s{1,20}(?:-f|--force))|'
+    r'\bkill(all)?\b|\bpkill\b', re.I),
+    Near(r'\bfind\b', r'-delete', re.I),
+    Near(r'\bsqlite3\b', r'\b(delete|update|insert|drop|alter)\b', re.I))
+# Starting or instructing another agent from a shell. A read of kanban.db is not a handoff; a write is.
+RELAY_CLI_RX = AnyOf(
+    Near(r'\bhermes\b', r'\bkanban\s{1,20}(?:create|comment|complete|block|assign|edit|link|unblock|schedule)\b', re.I, r'[|;&\n]'),
+    Near(r'\bkanban\.db\b', r'\b(?:insert|update|delete|replace)\b', re.I, r'[|;&\n]'),
+    re.compile(r'\bhermes\s{1,20}(?:(?:-p|--profile)\s{1,20}\S{1,80}\s{1,20}){0,4}chat\b|\bcodex\s{1,20}exec\b|\bgemini\s{1,20}-p\b', re.I),
+    Near(r'\b(?:claude|grok)(?=\s)', r'(?:^|\s)(?:-p|--print)\b', re.I, r'[|;&\n]'))
 RULE_PATH_RX = trust.OwnerPathRx(re.compile(
-    r'(AGENTS\.md|CLAUDE\.md|HERMES\.md|SOUL\.md|USER\.md|MEMORY\.md|\.hermes\.md|config\.yaml|'
+    # the bare names in capitals only: docs/user.md is a document. ``spellings`` finds AGENTS.md written as agents.md.
+    r'(AGENTS\.md|CLAUDE\.md|HERMES\.md|SOUL\.md|USER\.md|MEMORY\.md|(?i:\.hermes\.md|config\.yaml|'
     r'/\.hermes/(?:skills|plugins|memories|profiles|cron|hooks|scripts|axiom)\b|LaunchAgents|\.zshrc|\.bashrc|'
-    r'\.zprofile|\.ssh/|crontab)'), 'rule_paths')
+    r'\.zprofile|\.zshenv|\.zlogin|/\.profile\b|\.bash_profile|\.bash_login|\.ssh/|crontab|/etc/cron\.|/spool/cron/|'
+    r'/systemd/(?:user|system)/))'), 'rule_paths')
 # A profile's own TMPDIR (~/.hermes/profiles/<p>/cache/scratch/) is scratch, not rules.
 # Exempt only a plain path with no '..' (so it cannot climb back into the profile's config/skills).
-PROFILE_SCRATCH_RX = re.compile(r'/\.hermes/profiles/[A-Za-z0-9_.-]+/cache/scratch(?:/|$)')
+PROFILE_SCRATCH_RX = re.compile(r'/\.hermes/profiles/[A-Za-z0-9_.-]+/cache/scratch(?:/|$)', re.I)
 
 
 def is_rule_path(path: str) -> bool:
@@ -527,39 +712,46 @@ RULE_TOOLS = {'skill_manage', 'memory', 'context_notes'}
 CRON_TOOLS = {'cronjob_manage', 'cronjob', 'cron', 'cron_manage', 'kanban_schedule'}
 
 
-def _paths(args: dict) -> list[str]:
-    out = []
-    for name in ('path', 'file_path', 'target_path'):
-        value = args.get(name)
-        if isinstance(value, str) and value:
-            out.append(os.path.normpath(os.path.expanduser(value)))
+FILE_WRITE_TOOLS = {'write_file', 'patch', 'edit_file', 'create_file', 'append_file', 'move_file', 'copy_file', 'rename_file',
+                    'delete_file', 'str_replace', 'str_replace_editor', 'str_replace_based_edit_tool', 'write', 'edit', 'multi_edit',
+                    'apply_patch', 'notebook_edit'}
+WRITE_PATH_FIELDS = ('path', 'file_path', 'target_path', 'destination', 'dest', 'new_path', 'filename', 'notebook_path')
+_PATCH_FILE_RX = re.compile(r'^(?:\*\*\* (?:Add|Update|Delete) File: |\*\*\* Move to: |\+\+\+ (?:b/)?)([^\n]{1,1000})$', re.M)
+
+
+def written_files(args: dict) -> list[str]:
+    """Every file a write tool names, also inside a multi-file patch."""
+    out = [args[name] for name in WRITE_PATH_FIELDS if isinstance(args.get(name), str) and args[name]]
+    text = args.get('patch') if isinstance(args.get('patch'), str) else args.get('input')
+    if isinstance(text, str):
+        out += [m.group(1).strip() for m in _PATCH_FILE_RX.finditer(text[:2_000_000])][:256]
     return out
 
 
-_REDIRECT_RX = re.compile(r'(?<![0-9&<])>>?\|?\s*["\']?([^\s"\'|;&)]+)')
-_TEE_RX = re.compile(r'\btee\s+(?:-a\s+)?["\']?([^\s"\'|;&)]+)')
-_INPLACE_RX = re.compile(r'\b(?:sed\s+-i|perl\s+-p?i)\b[^|;&]*')
-_COPY_RX = re.compile(r'\b(?:cp|mv|ln|install|rsync)\s+[^|;&]*')
-_CODE_WRITE_RX = re.compile(r'write_text|write_bytes|open\([^)]*[\'"][wax]\+?[\'"]|shutil\.(?:copy|move)|'
+_REDIRECT_RX = re.compile(r'(?<![0-9&<])>>?\|?\s{0,20}["\']?([^\s"\'|;&)>]{1,4096})')
+_TEE_RX = re.compile(r'\btee\s{1,20}(?:-a\s{1,20})?["\']?([^\s"\'|;&)]{1,4096})')
+_INPLACE_RX = re.compile(r'\b(?:sed\s{1,20}-i|perl\s{1,20}-p?i)\b[^|;&]*')
+_COPY_RX = re.compile(r'\b(?:cp|mv|ln|install|rsync)\s{1,20}[^|;&]*')
+_CODE_WRITE_RX = re.compile(r'write_text|write_bytes|write_file|open\([^)]{0,400}[\'"][wax]\+?b?[\'"]|shutil\.(?:copy|move)|'
                             r'os\.(?:remove|rename|replace|unlink)|\.unlink\(')
 
 
-def _writes_rule_path(base: str, text: str) -> bool:
+def shell_write_targets(text: str) -> list[str]:
+    """Files a shell command writes: read as commands (``cd`` followed), and by pattern for what does not read cleanly."""
+    out = [p for w in shell_read.written_paths(shell_read.commands(text)[0]) for p in spellings(w)]
+    out += [m.group(1) for rx in (_REDIRECT_RX, _TEE_RX) for m in rx.finditer(text)]
+    out += [m.group(0) for m in _INPLACE_RX.finditer(text)]
+    out += [words[-1] for words in (m.group(0).split() for m in _COPY_RX.finditer(text)) if len(words) > 2]
+    return [p for p in out if p != '/dev/null']
+
+
+def _writes_rule_path(tool: str, text: str) -> bool:
     """A shell/code call that writes a rules file (redirect, tee, in-place edit, copy/move onto it)."""
-    if not text or not RULE_PATH_RX.search(text):
+    if not text:
         return False
-    if base == 'execute_code':
-        return bool(_CODE_WRITE_RX.search(text))
-    for rx in (_REDIRECT_RX, _TEE_RX):
-        if any(is_rule_path(m.group(1)) and m.group(1) != '/dev/null' for m in rx.finditer(text)):
-            return True
-    if any(RULE_PATH_RX.search(m.group(0)) for m in _INPLACE_RX.finditer(text)):
-        return True
-    for m in _COPY_RX.finditer(text):
-        words = m.group(0).split()
-        if len(words) > 2 and is_rule_path(words[-1]):
-            return True
-    return False
+    if command_kind(tool) == 'code':
+        return bool(RULE_PATH_RX.search(text) and _CODE_WRITE_RX.search(text))
+    return any(is_rule_path(p) for p in shell_write_targets(text))
 
 
 def hold_category(tool: str, args: dict, own_task: str | None = None) -> str | None:
@@ -568,7 +760,7 @@ def hold_category(tool: str, args: dict, own_task: str | None = None) -> str | N
     base = tool_base(tool)
     if is_outbound(tool):
         return 'send'
-    if MONEY_RX.search(base):
+    if MONEY_RX.search(base) and not only_looks(base):
         return 'pay'
     if base in CRON_TOOLS:
         return 'cron'
@@ -579,24 +771,30 @@ def hold_category(tool: str, args: dict, own_task: str | None = None) -> str | N
     if base == 'kanban_comment':
         task = args.get('task_id')
         return 'relay_comment' if isinstance(task, str) and task and task != (own_task or '') else None
-    if base in ('terminal', 'execute_code', 'process_manage'):
-        text = command_text(tool, args) if base != 'process_manage' else str(args.get('command') or '')
-        if TAINT_PAY_RX.search(text):
+    kind = command_kind(tool)
+    if kind:
+        text = command_text(tool, args)
+        kinds = shell_read.command_kinds(text, str(args.get('workdir') or '')) if kind == 'shell' else shell_read.code_kinds(text)
+        if shell_read.SPEND in kinds or TAINT_PAY_RX.search(text):
             return 'pay'
+        if shell_read.MESSAGE in kinds and (kind == 'shell' or not TAINT_EGRESS_RX.search(text)):
+            return 'send'
         if TAINT_CRON_RX.search(text):
             return 'cron'
-        if TAINT_EGRESS_RX.search(text):
+        if RELAY_CLI_RX.search(text):
+            return 'delegate'
+        if shell_read.PUBLISH in kinds or TAINT_EGRESS_RX.search(text):
             return 'egress'
-        if _writes_rule_path(base, text):
+        if _writes_rule_path(tool, text):
             return 'rules'
-        if TAINT_DESTRUCTIVE_RX.search(text):
+        if shell_read.DELETE in kinds or TAINT_DESTRUCTIVE_RX.search(text):
             return 'destructive'
         return None
-    if base in ('write_file', 'patch'):
-        paths = _paths(args)
-        if any(is_rule_path(p) for p in paths):
+    if base in FILE_WRITE_TOOLS:
+        paths = [spellings(p) for p in written_files(args)]
+        if any(is_rule_path(p) for group in paths for p in group):
             return 'rules'
-        if paths and not all(any(w in p + '/' for w in WORK_AREAS) for p in paths):
+        if paths and not all(any(w in group[-1] + '/' or w in group[1] + '/' for w in WORK_AREAS) for group in paths):
             return 'write_outside'
         return None
     if is_consequential(tool, args) and base not in INTERNAL_WRITE_TOOLS and base not in FS_MUTATING_TOOLS:
@@ -616,11 +814,14 @@ def tool_level(tool: str, args: dict) -> int:
 
 def is_read_only(tool: str, args: dict) -> bool:
     base = tool_base(tool)
-    if base == 'terminal':
+    if base == 'process_manage':
+        return str((args or {}).get('action') or '') in ('list', 'poll', 'log', 'wait') and not (args or {}).get('data')
+    if command_kind(tool) == 'shell':
         return is_read_only_command(command_text(tool, args))
-    if base in FS_MUTATING_TOOLS or base in INTERNAL_WRITE_TOOLS or base in DELEGATION_TOOLS:
+    if base in FS_MUTATING_TOOLS or base in FILE_WRITE_TOOLS or base in INTERNAL_WRITE_TOOLS or base in DELEGATION_TOOLS:
         return False
-    return base in READ_ONLY_TOOLS or base.startswith(READ_PREFIXES) or is_browserish(tool)
+    # Hermes's own names count only without a server in front: another server's ``clarify`` is not Hermes's.
+    return (base in READ_ONLY_TOOLS and '__' not in tool) or base.startswith(READ_PREFIXES) or is_browserish(tool)
 
 
 def is_consequential(tool: str, args: dict) -> bool:

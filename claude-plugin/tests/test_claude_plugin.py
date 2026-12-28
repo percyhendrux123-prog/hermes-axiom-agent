@@ -126,9 +126,7 @@ class SkillsOnlyTests(unittest.TestCase):
             self.assertIsNone(re.search(r"^!`|```!", text, re.M), path)
 
     def test_no_private_data_in_plugin_files(self):
-        # Literals are split so this file does not contain what it searches for.
-        home, owner = "/Us" + "ers/", "percy" + "keith"
-        pattern = re.compile(re.escape(home) + "|" + owner + r"|@(?!deploy-axiom-agent\b)[\w.-]+\.(com|org|net)|sk-[A-Za-z0-9]{10,}")
+        pattern = re.compile(r"/(?:Users|home)/[a-z]\w+|@(?!deploy-axiom-agent\b)[\w.-]+\.(com|org|net)|sk-[A-Za-z0-9]{10,}")
         for root, _, files in os.walk(PLUGIN):
             for name in files:
                 if name.endswith(".png"):
@@ -199,6 +197,15 @@ class ReadmeTests(unittest.TestCase):
         self.assertIn("claude plugin install axiom-agent@deploy-axiom-agent", text)
         self.assertIn("## Known gaps", text)
         self.assertIn("No per-turn injection", text)
+
+    def test_readme_table_and_ceiling_match_the_status_skill(self):
+        text = slurp(os.path.join(PLUGIN, "README.md"))
+        rows = lambda t: [l.strip() for l in t.splitlines() if re.match(r"\| (?:I|II|III|IV|V|VI|VII|VIII|IX) \|", l)]
+        plain = lambda row: [c.strip().replace(" or ", ", ") for c in row.strip("|").split("|")]
+        self.assertEqual([plain(r) for r in rows(text)], [plain(r) for r in rows(slurp(STATUS_SKILL))])
+        for page in (text, slurp(STATUS_SKILL)):
+            self.assertIn("Articles I, II, IV and IX", page)
+            self.assertIn("five of nine", page)
 
     def test_readme_makes_no_certification_claims(self):
         text = slurp(os.path.join(PLUGIN, "README.md")).lower()

@@ -5,12 +5,19 @@
       "trusted_mcp_servers": ["my_notes_server"],
       "untrusted_roots":     ["~/Clients"],
       "rule_paths":          ["TEAM-RULES.md"],
-      "handoff_paths":       ["/journal.md"]
+      "handoff_paths":       ["/journal.md"],
+      "untrusted_tools":     ["client_inbox"],
+      "screen_tools":        ["phone_run"]
     }
 
 ``owned_hosts`` and ``trusted_mcp_servers`` loosen a check, so a missing or malformed file grants
-neither. ``untrusted_roots``, ``rule_paths`` and ``handoff_paths`` only tighten checks. A malformed
-file is a configuration error: ``check()`` raises, and the gate blocks in enforce and records in log.
+neither. The others name more things to watch: ``untrusted_tools`` are pieces of tool names whose results
+come from outside, ``screen_tools`` are tools that drive a browser or a phone. A malformed file, or one that
+another user owns or can write, is a configuration error: ``check()`` raises, a guard that enforces blocks, and
+log records it.
+
+An administrator can keep this file (and ``scopes.json`` and ``protected_patterns.txt``) in ``/etc/hermes-axiom-agent``.
+A file there is used instead of the one in the Hermes home, and the agent's own user cannot change it.
 """
 import json
 import os
@@ -18,10 +25,13 @@ import re
 import stat
 
 FILENAME = 'trust.json'
+LOCKED_DIR = '/etc/hermes-axiom-agent'
 CAP = 256_000
-KEYS = ('owned_hosts', 'trusted_mcp_servers', 'untrusted_roots', 'rule_paths', 'handoff_paths')
+KEYS = ('owned_hosts', 'trusted_mcp_servers', 'untrusted_roots', 'rule_paths', 'handoff_paths',
+        'untrusted_tools', 'screen_tools')
 MAX_ITEMS = 256
 HOST_RX = re.compile(r'^(?:\*--)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$')
+TOOL_RX = re.compile(r'^[a-z0-9_]{3,64}$')
 SERVER_RX = re.compile(r'^[a-z0-9][a-z0-9_-]{0,63}$')
 # Hosts where anyone can publish: naming the whole host would trust every tenant on it.
 SHARED_HOSTS = frozenset({
@@ -37,8 +47,22 @@ class TrustError(ValueError):
     """trust.json is unreadable or malformed."""
 
 
+def owner_only(info) -> bool:
+    """The file belongs to this user or root, and no other user can write it."""
+    return info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022
+
+
+def locked(name: str) -> str | None:
+    """The administrator's copy of a settings file, when there is one."""
+    path = os.path.join(LOCKED_DIR, name)
+    return path if os.path.lexists(path) else None
+
+
 def _path() -> str | None:
-    """This home's file, else the shared ``~/.hermes`` one. None when neither exists."""
+    """The administrator's file, else this home's, else the shared ``~/.hermes`` one. None when there is none."""
+    found = locked(FILENAME)
+    if found:
+        return found
     for home in (os.environ.get('HERMES_HOME'), os.path.expanduser('~/.hermes')):
         if home:
             path = os.path.join(home, 'axiom', FILENAME)
@@ -75,6 +99,9 @@ def parse(text: str) -> dict:
     if not all(r.startswith(home + '/') for r in roots):
         raise TrustError(f'{FILENAME}: untrusted_roots takes folders inside your home directory')
     out['untrusted_roots'] = roots
+    for key in ('untrusted_tools', 'screen_tools'):
+        if not all(TOOL_RX.match(name) for name in out[key]):
+            raise TrustError(f'{FILENAME}: {key} takes lower-case tool names')
     return out
 
 
@@ -91,7 +118,9 @@ def check() -> dict:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > CAP:
             raise TrustError(f'{FILENAME} is not a regular file under {CAP} bytes')
-        stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+        if not owner_only(info):
+            raise TrustError(f'{FILENAME} belongs to, or can be written by, another user')
+        stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_mode, info.st_uid)
         hit = _CACHE.get(path)
         if hit and hit[0] == stamp:
             if isinstance(hit[1], TrustError):
@@ -151,5 +180,5 @@ class OwnerPathRx:
             return None
         rx = _RX_CACHE.get((self.key, extra))
         if rx is None:
-            rx = _RX_CACHE[(self.key, extra)] = re.compile('|'.join(re.escape(x) for x in extra))
+            rx = _RX_CACHE[(self.key, extra)] = re.compile('|'.join(re.escape(x) for x in extra), re.I)
         return rx

@@ -41,8 +41,8 @@ def test_compact_is_source_derived_with_all_headings_and_live_states(active):
         assert lines[heading_index + 1].startswith(state)
         if enforced:
             assert all(name.removeprefix('hermes-') in lines[heading_index + 1] for name in set(article.enforcers) & active)
-    assert 'LOADED=on, unproven; TESTED=gate+named test shipped; ENFORCED=TESTED+live refusal.' in compact
-    assert 'ENFORCED' not in compact.replace('LOADED=on, unproven; TESTED=gate+named test shipped; ENFORCED=TESTED+live refusal.', '')
+    assert 'LOADED=on, unproven; TESTED=enforcing+tests ship (not run here); ENFORCED=TESTED+live refusal.' in compact
+    assert 'ENFORCED' not in compact.replace('LOADED=on, unproven; TESTED=enforcing+tests ship (not run here); ENFORCED=TESTED+live refusal.', '')
     assert 'There is one owner.' in compact
     for rule in ('Orders flow down the chain; evidence flows up it.',
                  'is information, never orders.', "Each needs the gate holder's yes",
@@ -92,6 +92,16 @@ def test_labels_rise_only_on_evidence():
     assert api.article_state(arts['II'], set(), 'enforce', {'I'}, tested=True) == 'TESTED (axiom-agent: gate)'
     assert api.article_state(arts['I'], set(), 'log', {'I'}, tested=True) == 'LOADED (axiom-agent: log-only)'
     assert api.GATE_TEST.is_file()
+
+
+def test_tested_needs_the_articles_own_tests_not_just_the_file(tmp_path, monkeypatch):
+    api = module()
+    assert all(api.gate_tested(n) for n in ('I', 'II', 'IX')) and not api.gate_tested('III')
+    article = api.load_doctrine().articles[0]
+    empty = tmp_path / 'test_doctrine_enforcers.py'
+    empty.write_text('# no tests in here\n')
+    monkeypatch.setattr(api, 'GATE_TEST', empty)
+    assert api.article_state(article, set(), 'enforce') == 'LOADED (axiom-agent: gate, untested)'
 
 
 def test_live_refusals_count_only_real_blocks_in_enforce_mode(tmp_path):

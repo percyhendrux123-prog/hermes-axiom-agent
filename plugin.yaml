@@ -48,7 +48,7 @@ config_schema:
     type: str
     choices: ["off", log, enforce]
     default: log
-    description: "Persistence write-guard (Article II): memory, skill, rules-file, handoff, cron and card writes from a session that read untrusted content. log records WOULD_HOLD and PERSIST_SEEN; enforce holds for owner approval. Raised to enforce when enforcement is enforce or II is in enforce_articles. An invalid value is treated as enforce."
+    description: "Persistence write-guard (Article II): memory, skill, rules-file, handoff, cron and card writes from a session that read untrusted content. log records WOULD_HOLD and PERSIST_SEEN; enforce holds for owner approval. Writes to the gate's own settings are held in every session once any guard enforces. Raised to enforce when enforcement is enforce or II is in enforce_articles. An invalid value is treated as enforce."
   relay_guard:
     type: str
     choices: ["off", log, enforce]

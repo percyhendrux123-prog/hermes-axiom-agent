@@ -29,11 +29,13 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import threading
 import time
 from pathlib import Path
 
-from .common import CONFIG_CAP, command_text, hold_category, inner_calls, sha256, tool_base
+from .common import (CONFIG_CAP, RELAY_CLI_RX, ConfigError, command_text, hold_category, inner_calls, is_regular, read_capped, sha256,
+                     tool_base)
 
 VERSION = 2
 TASK_RX = re.compile(r'^t_[0-9a-f]{6,40}$')
@@ -56,13 +58,9 @@ UNKNOWN_HOLDS = HOLD_ON_INHERIT + ('relay_transport',)
 UNVERIFIED_TRANSPORTS = ('files dropped for another agent', 'MCP tools that reach another agent',
                          'messaging/reply tools', 'browser actions', 'board writes by unseen tools',
                          'shell relays not matched by RELAY_CLI_RX', 'deferred carriers (cron prompts, scripts)')
-WRAP_FIELDS = {'delegate_task': ('goal', 'context'), 'kanban_create': ('body',), 'kanban_comment': ('body',),
+WRAP_FIELDS = {'delegate_task': ('goal', 'context', 'message'), 'kanban_create': ('body',), 'kanban_comment': ('body',),
                'kanban_complete': ('summary', 'result'), 'kanban_block': ('reason',),
                'kanban_request_review': ('summary',), 'kanban_request_changes': ('reason',)}
-RELAY_CLI_RX = re.compile(  # a read-only query of kanban.db is not a handoff; a write is
-    r'\bhermes\b[^|;&\n]*\bkanban\s+(?:create|comment|complete|block|assign|edit|link|unblock|schedule)\b|'
-    r'\bkanban\.db\b[^|;&\n]*\b(?:insert|update|delete|replace)\b|\bhermes\s+(?:-p\s+\S+\s+|--profile\s+\S+\s+)*chat\b|'
-    r'\bclaude\s+(?:[^|;&\n]*\s)?-p\b|\bcodex\s+exec\b|\bgemini\s+-p\b', re.I)
 ENVELOPE_TAG = '[AXIOM RELAY ENVELOPE]'
 TITLE_PREFIX = '[relay evidence] '
 MARKERS = (ENVELOPE_TAG, '<<<EVIDENCE', 'EVIDENCE>>>')
@@ -144,7 +142,7 @@ class RelayStore:
 
     def _lock_fd(self, path: Path, mode: int):
         """Bounded flock on the per-key lock file (exclusive for writers, shared for readers)."""
-        fd = os.open(path.with_name(f'.{path.name}.lock'), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = os.open(path.with_name(f'.{path.name}.lock'), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         deadline = time.monotonic() + self.lock_budget
         while True:
             try:
@@ -158,12 +156,14 @@ class RelayStore:
 
     def _load(self, path: Path, kind: str = '') -> dict:
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
             return {}
         except OSError as exc:
             raise StoreUnknown('unreadable') from exc
         with os.fdopen(fd, 'rb') as handle:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise StoreUnknown('not a regular file')
             data = handle.read(MAX_FILE + 1)
         if len(data) > MAX_FILE:
             raise StoreUnknown('oversize')
@@ -215,7 +215,7 @@ class RelayStore:
                     dirty = self._dirty(path)
                     was_dirty = dirty.exists()
                     if not was_dirty:
-                        os.close(os.open(dirty, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+                        os.close(os.open(dirty, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600))
                     data = self._load(path, kind)
                     fn(data)
                     data['v'] = VERSION
@@ -223,7 +223,7 @@ class RelayStore:
                     if len(blob) > MAX_FILE:
                         raise StoreUnknown('checkpoint over cap after bounding')
                     tmp = path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
-                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
                     with os.fdopen(fd, 'wb') as handle:
                         handle.write(blob)
                         handle.flush()
@@ -242,7 +242,7 @@ class RelayStore:
                 # a write that never got the lock (or failed before its marker) must not be a
                 # silent lost update in OTHER processes: leave the durable dirty marker (atomic create, no lock).
                 try:
-                    os.close(os.open(self._dirty(path), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+                    os.close(os.open(self._dirty(path), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600))
                 except OSError:
                     pass
             raise exc if isinstance(exc, StoreUnknown) else StoreUnknown(type(exc).__name__)
@@ -371,6 +371,8 @@ class Board:
         db = self.db_fn()
         if db is None:
             return None
+        if not is_regular(db):
+            raise StoreUnknown('board')
         try:
             conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=DB_TIMEOUT)
             try:
@@ -400,11 +402,7 @@ class Board:
 
 
 def is_relay_cli(tool: str, args: dict) -> bool:
-    base = tool_base(tool)
-    if base not in ('terminal', 'execute_code', 'process_manage'):
-        return False
-    text = command_text(tool, args) if base != 'process_manage' else str((args or {}).get('command') or '')
-    return bool(RELAY_CLI_RX.search(text))
+    return bool(RELAY_CLI_RX.search(command_text(tool, args)))
 
 
 def create_calls(tool: str, args: dict) -> list[dict]:
@@ -560,7 +558,7 @@ class RelayGuard:
 
     # ---------------------------------------------------------------- lifecycle
     def sweep(self, max_age=STORE_MAX_AGE, max_files=STORE_MAX_FILES) -> dict:
-        """Ages out clean checkpoints older than ``max_age`` and trims each kind to ``max_files`` (oldest
+        """Ages out clean checkpoints older than ``max_age`` (a session with taint stays) and trims each kind to ``max_files`` (oldest
         first). A dirty key is never removed (it must stay UNKNOWN). Aged-out cards fail closed later
         (post-install card with no label = LABEL_MISSING); an aged-out session reads empty (stated limit)."""
         out = {}
@@ -576,8 +574,9 @@ class RelayGuard:
                     pass
             files.sort()
             cut = now() - max_age
-            gone = [p for t, p in files if t < cut]
-            rest = [p for t, p in files if t >= cut]
+            gone = [p for t, p in files if t < cut and not self._carries_taint(kind, p)]
+            old = set(gone)
+            rest = [p for _t, p in files if p not in old]
             gone += rest[:max(0, len(rest) - max_files)]
             for path in gone:
                 for extra in (path, path.with_name(f'.{path.name}.lock')):
@@ -587,6 +586,17 @@ class RelayGuard:
                         pass
             out[kind] = len(gone)
         return out
+
+    def _carries_taint(self, kind: str, path: Path) -> bool:
+        """An idle session that read outside content must not wake up clean. A card needs no such care: once its label is
+        gone it reads as LABEL_MISSING. A record that cannot be read is kept."""
+        if kind != 'sessions':
+            return False
+        try:
+            rec = self.store._load(path, kind)
+        except StoreUnknown:
+            return True
+        return bool(rec.get('taint') or rec.get('sticky') or (rec.get('parent') or {}).get('tainted'))
 
     # ---------------------------------------------------------------- install epoch
     def _install_path(self) -> Path:
@@ -605,10 +615,9 @@ class RelayGuard:
 
     def install_epoch(self) -> float | None:
         try:
-            return float(self._install_path().read_text()[:32])
-        except FileNotFoundError:
-            return None
-        except (OSError, ValueError) as exc:
+            text = read_capped(self._install_path(), 64)
+            return None if text is None else float(text)
+        except (OSError, ValueError, ConfigError) as exc:
             raise StoreUnknown('install marker') from exc
 
     def _post_install(self, task: str) -> bool:

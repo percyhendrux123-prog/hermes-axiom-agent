@@ -14,20 +14,20 @@ import time
 import uuid
 
 from . import trust
-from .common import (CONFIG_CAP, LEDGER, MANIFESTS, PROTECTED, REFUSALS, SCOPES, STANDING, ConfigError,
+from .common import (CONFIG_CAP, LEDGER, MANIFESTS, PROTECTED, REFUSALS, SCOPES, STANDING, STATE_DIRNAME, ConfigError,
                      append_jsonl, article_mode, enforced_articles, hold_category, inner_calls, is_network_egress,
                      lock_bounded,
                      mode_is_valid, norm_tool, now_utc,
-                     read_capped, resolve_mode, session_enforce, sha256, short_id, state_dir, tool_base,
+                     read_capped, resolve_mode, session_enforce, sha256, short_id, state_dir, tool_base, any_enforce, builtin_modes, is_read_only, is_regular,
                      write_json_atomic)
 from .axiom_delegation_gate import (DEFAULTS, ScopeManifest, check_call, check_delegation,
                                     child_manifest_for_card, load_scopes, load_worker_manifest,
                                     manifest_path)
 from .axiom_secret_guard import ScanLimit, is_internal_record, load_protected, redact_args, scan_args
 from .axiom_taint_guard import TaintBook, hold_message, judge, mark_result
-from .axiom_write_guard import (SessionBook, decide as persist_decide, hold_message as persist_message,
+from .axiom_write_guard import (SessionBook, decide as persist_decide, gate_target, hold_message as persist_message,
                                 instruction_shape, persist_target, written_text)
-from .common import untrusted_source
+from .common import external_mcp_server, untrusted_source
 from .axiom_egress_guard import (WITHHELD, EgressBook, effective_redirect, egress_findings, egress_urls, judge_egress,
                                  judge_reply, neutralise, pay_click, plain_fetch, route_coverage, safe_plain_text, tainted_delivery,
                                  sanitise_reason, shell_send, track_navigation,
@@ -66,12 +66,18 @@ def _severity(item) -> int:
     return 2
 
 
+class ListError(ConfigError):
+    """trust.json, scopes.json, the owner's patterns or the enforcement setting could not be used."""
+
+
 class Enforcer:
     def __init__(self, ctx, home, env=None):
         self.ctx = ctx
         self.home = home
         self.env = os.environ if env is None else env
         self.taint = TaintBook()
+        self.approvals_fn = None       # () -> 'off' when Hermes would pass an approval request without asking
+        self.typed: OrderedDict = OrderedDict()   # (session, process) -> the unfinished line typed into it
         self.persist = SessionBook()   # session-sticky taint + untrusted-result shingles
         self.egress = EgressBook()     # session taint, known URLs, owner hosts, current browser page
         self.children: dict[str, ScopeManifest] = {}
@@ -149,12 +155,12 @@ class Enforcer:
 
     def _config(self, state):
         if not mode_is_valid(self.ctx):
-            raise ConfigError('enforcement setting is not off, log or enforce')
+            raise ListError('enforcement setting is not off, log or enforce')
         try:
             trust.check()
-        except trust.TrustError as exc:
-            raise ConfigError(str(exc)) from exc
-        return load_scopes(state / SCOPES), load_protected(state / PROTECTED)
+            return load_scopes(state / SCOPES), load_protected(state / PROTECTED)
+        except (trust.TrustError, ConfigError) as exc:
+            raise ListError(str(exc)) from exc
 
     def _scope(self, session_id, scopes, state):
         """(count key, manifest, actor) for the session making a call. Bound subagents are kept in
@@ -216,6 +222,8 @@ class Enforcer:
         db = self._kanban_db()
         found = ''
         if db is not None:
+            if not is_regular(db):
+                raise ConfigError('kanban board unreadable')
             try:
                 conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=2)
                 try:
@@ -279,6 +287,8 @@ class Enforcer:
         db = self._state_db()
         found = ''
         if db is not None:
+            if not is_regular(db):
+                raise sqlite3.OperationalError('not a database file')
             conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=SOURCE_DB_TIMEOUT)
             try:
                 row = conn.execute(SOURCE_QUERY, (sid,)).fetchone()
@@ -351,7 +361,7 @@ class Enforcer:
     def _next_count(self, state, key: str) -> int:
         """Calls already made in a scope, then +1; shared across plugin instances via counts.json."""
         import fcntl
-        lock_fd = os.open(state / '.counts.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        lock_fd = os.open(state / '.counts.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
             if not lock_bounded(lock_fd):     # never sit in the hook until Hermes's own time limit
                 raise ConfigError('state lock busy')
@@ -376,7 +386,7 @@ class Enforcer:
         """Article I failure counter in standing.json (read by the standing plugin/dashboard)."""
         import fcntl
         path = state / STANDING
-        lock_fd = os.open(state / '.standing.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        lock_fd = os.open(state / '.standing.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
             if not lock_bounded(lock_fd):     # never sit in the hook until Hermes's own time limit
                 raise ConfigError('state lock busy')
@@ -456,7 +466,8 @@ class Enforcer:
         if is_network_egress(tool, args) and not is_internal_record(tool, args):
             # partial and unknown routes are their own rows; a parsed URL elsewhere in the
             # call no longer hides an unparsed network statement.
-            route = route_coverage(tool, args)
+            route = 'matched' if external_mcp_server(tool) or tool_base(tool) == 'process_manage' and not egress_urls(tool, args)[0] \
+                else route_coverage(tool, args)
             if route != 'matched' and not (pay and route == 'unknown'):
                 out.append({'article': 'II', 'kind': 'TELEMETRY', 'rule': 'EGRESS_UNPARSED', 'sources': prior,
                             'route': route})
@@ -481,6 +492,9 @@ class Enforcer:
     def _persist_judge(self, tool, args, session_id, own_task, source):
         """The persistence write-guard. Taints the session book on an untrusted read, then
         judges a persistent write (memory, skill, rules file, handoff, cron, card) against it."""
+        gate = self._gate_finding(tool, args)
+        if gate:
+            return gate
         if self.persist_mode() == 'off':
             return []
         sid = str(session_id or '')
@@ -503,6 +517,75 @@ class Enforcer:
                  'reason': verdict[1], 'overlap': overlap, 'shape': shape,
                  'message': persist_message(tool, target[0], verdict[1], sources)}]
 
+    def _gate_dirs(self) -> tuple:
+        """The folders this gate really uses: its state, and its own code (a linked install included)."""
+        code = Path(__file__).resolve().parents[2]
+        return tuple(str(p).lower() for p in (Path(self.home()) / STATE_DIRNAME, Path(os.path.realpath(self.home())) / STATE_DIRNAME, code))
+
+    def _gate_finding(self, tool, args) -> list:
+        if not gate_target(tool, args, self._gate_dirs()):
+            return []
+        return [{'article': 'II', 'kind': 'PERSIST_HOLD', 'rule': 'PERSIST_WRITE', 'sources': [], 'persist_kind': 'gate_config',
+                 'persist_detail': None, 'reason': 'gate_config', 'overlap': 0, 'shape': [],
+                 'message': persist_message(tool, 'gate_config', 'gate_config', [])}]
+
+    def _guarding(self, sid='') -> bool:
+        """Any guard of this plugin is on enforce (session_enforce: for a session it covers; '' = for any)."""
+        if any_enforce(builtin_modes(self.ctx)) or self.persist_mode() == 'enforce' or 'enforce' in self.egress_modes().values():
+            return True
+        mode, kinds, _cats, _error = session_enforce(self.ctx)
+        return mode == 'enforce' and (not sid or self.session_kind(sid) in kinds)
+
+    def _list_fault(self, tool, args, sid) -> bool:
+        """A list the guards depend on cannot be read while one of them enforces: only a plain local read may run."""
+        try:
+            if not self._guarding(sid):
+                return False
+            args = args if isinstance(args, dict) else {}
+            calls = [(tool, args)] if tool_base(tool) != 'tool_call' else inner_calls(tool, args)
+            return any(not is_read_only(t, a) or is_network_egress(t, a) for t, a in calls)
+        except Exception:
+            return True
+
+    def _taint_on_fault(self, tool, args, sid, turn_id) -> None:
+        """The normal path failed, maybe before it marked this read. Mark it anyway: a fault never leaves a session clean."""
+        try:
+            for t, a in [(tool, args if isinstance(args, dict) else {})] + inner_calls(tool, args if isinstance(args, dict) else {}):
+                source = untrusted_source(t, a)
+                if source:
+                    self.taint.mark(sid, turn_id, source, t)
+                    self.persist.taint(sid, source)
+                    self.egress.taint(sid, source)
+        except Exception:
+            pass
+
+    def _typed_line(self, tool, args, sid) -> dict:
+        """Text typed into a running process can arrive in pieces; each piece is judged with the unfinished line before it."""
+        data = args.get('data')
+        if tool_base(tool) != 'process_manage' or not isinstance(data, str) or args.get('action') not in ('write', 'submit'):
+            return args
+        key = (sid, str(args.get('session_id') or ''))
+        with self._lock:
+            line = self.typed.pop(key, '') + data
+            rest = '' if args['action'] == 'submit' else line.rpartition('\n')[2][-4096:]
+            if rest:
+                self.typed[key] = rest
+                while len(self.typed) > 256:
+                    self.typed.popitem(last=False)
+        return {**args, 'data': line}
+
+    def _ask(self, message, rule_key) -> dict:
+        """An approval request, or a block when nobody would be asked: with approvals off Hermes passes the request itself."""
+        try:
+            off = self.env.get('HERMES_YOLO_MODE', '').strip().lower() in ('1', 'true', 'yes', 'on') or \
+                (self.approvals_fn is not None and self.approvals_fn() == 'off')
+        except Exception:
+            off = False
+        if off:
+            return {'action': 'block', 'message': f'BLOCKED_FOR_OWNER · STOP: approvals are off, so nobody would be asked. {message} '
+                                                  'The owner can do this by hand, or turn approvals on.'}
+        return {'action': 'approve', 'message': message, 'rule_key': rule_key}
+
     def gate(self, tool_name='', args=None, session_id='', turn_id='', tool_call_id='', **_):
         """pre_tool_call: Article I scope, Article IX outbound block, Article II taint hold."""
         mode = self.mode()
@@ -511,7 +594,7 @@ class Enforcer:
         tool = norm_tool(tool_name)
         state = None
         try:
-            args = args if isinstance(args, dict) else {}
+            args = self._typed_line(tool, args if isinstance(args, dict) else {}, str(session_id or ''))
             state = state_dir(self.home())
             scopes, protected = self._config(state)
             sid = str(session_id or '')
@@ -531,12 +614,14 @@ class Enforcer:
             return self._decide(mode, state, results, tool, actor, sid, tool_call_id,
                                 enforced_articles(self.ctx) if mode == 'log' else frozenset(), scoped)
         except Exception as exc:
-            detail = f'{type(exc).__name__}: {exc}' if isinstance(exc, ConfigError) else type(exc).__name__
+            detail = f'ConfigError: {exc}' if isinstance(exc, ConfigError) else type(exc).__name__
             # a flipped article (enforce_articles) fails closed on its own surface. Every gated
             # article in this hook judges network egress (IX scan), so an error there blocks.
             fail_closed = mode == 'enforce' or (mode == 'log' and self._flipped_egress(tool, args)) \
                 or self._egress_enforced_route(tool, args, str(session_id or ''), turn_id) \
-                or self._scoped_fault(tool, args, str(session_id or ''))
+                or self._scoped_fault(tool, args, str(session_id or '')) \
+                or (isinstance(exc, ListError) and self._list_fault(tool, args, str(session_id or '')))
+            self._taint_on_fault(tool, args, str(session_id or ''), turn_id)     # after: the read itself is not its own taint
             eff_mode = 'enforce' if fail_closed else mode
             fields = {'article': '-', 'verdict': 'ERROR', 'rule': 'GATE_ERROR', 'detail': detail,
                       'tool': tool, 'mode': eff_mode, 'signal': 'STOP' if fail_closed else 'WHISPER'}
@@ -627,12 +712,12 @@ class Enforcer:
         blocks = [r for r in results if r['kind'] == 'BLOCK']
         holds = [r for r in results if r['kind'] == 'HOLD']
         # persistence write-guard records first, so a WOULD_BLOCK elsewhere never hides them.
-        pmode = self.persist_mode()
         persist_hold = None
         for item in results:
             if not item['kind'].startswith('PERSIST_'):
                 continue
             held = item['kind'] == 'PERSIST_HOLD'
+            pmode = 'enforce' if item['persist_kind'] == 'gate_config' and self._guarding() else self.persist_mode()
             enforce = held and pmode == 'enforce'
             self._record(state, REFUSALS if held else LEDGER, article='II',
                          verdict=('HOLD' if enforce else 'WOULD_HOLD') if held else 'PERSIST_SEEN',
@@ -706,12 +791,10 @@ class Enforcer:
         if enforcing:
             return {'action': 'block', 'message': ' '.join(dict.fromkeys(b['message'] for b in enforcing))}
         if persist_hold is not None:
-            return {'action': 'approve', 'message': persist_hold['message'],
-                    'rule_key': f'axiom-article-ii-persist:{tool}:{tool_call_id or uuid.uuid4().hex}'}
+            return self._ask(persist_hold['message'], f'axiom-article-ii-persist:{tool}:{tool_call_id or uuid.uuid4().hex}')
         if hold_enforcing is not None:
             # A per-call rule key keeps one approval from becoming an [a]lways allowlist entry.
-            return {'action': 'approve', 'message': hold_enforcing['message'],
-                    'rule_key': f'axiom-article-ii:{tool}:{tool_call_id or uuid.uuid4().hex}'}
+            return self._ask(hold_enforcing['message'], f'axiom-article-ii:{tool}:{tool_call_id or uuid.uuid4().hex}')
         return None
 
     # ------------------------------------------------------------------ Article IX redaction
@@ -728,13 +811,7 @@ class Enforcer:
             state = state_dir(self.home())
             _, protected = self._config(state)
             fields = REDACT_FIELDS.get(tool_base(tool)) or tuple(args)
-            partial, findings = {}, []
-            for name in fields:
-                if name in args:
-                    value, found = redact_args(args[name], protected)
-                    if found:
-                        partial[name] = value
-                        findings.extend(found)
+            partial, findings = redact_args(args, protected, fields=fields)
             if not partial:
                 return None
             enforce = mode == 'enforce'

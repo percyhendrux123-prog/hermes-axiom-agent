@@ -4,6 +4,20 @@
 
 First public release since 0.2.0. It covers everything in 0.3.0 to 0.4.1 below, which ran privately first.
 
+- Every gate was reviewed for other ways the same act can happen, and widened:
+  - Shell text is read as commands (wrappers, `sh -c`, `ssh`, pipes into a shell, variables, heredocs, script files) instead of matched as one string. Fewer misses. For the calm guard, quoted text, notes, dry runs and requests to this machine do not count; the taint hold still matches the raw text as well.
+  - Tools are recognised under other names and spellings, when they are handed a web address, and when text is typed into a running process. MCP servers you have not listed are treated as outside.
+  - Writes to the gate's own settings wait for the owner in every session.
+  - The payment-page check allows looking and blocks everything else.
+  - Paths are compared without regard to case and after links are followed. Linux cron, systemd and shell startup files count as persistent.
+  - Secrets that are spaced out, wrapped, restyled or split into strings are found.
+- A settings file that cannot be used stops everything but local reads while any guard enforces. Settings files another user can write are refused. `/etc/hermes-axiom-agent/` can hold them out of the agent's reach.
+- With approvals off, an enforced hold is a block, because Hermes would pass the request without asking.
+- Every pattern that reads outside text runs in linear time; tests time them. State files and databases that are not regular files are refused instead of waited on.
+- Relay guard: a message steered into a running child is wrapped as evidence, and an idle session that carries taint is not swept.
+- Calm guard: covers mail, deploy tools, API writes, payment SDKs, truncation and interpreter deletes; a clock that moves back restarts the wait.
+- `TESTED` needs the article's own tests in the shipped file, not only the file.
+- `trust.json` gains `untrusted_tools` and `screen_tools`, which replace tool names that were built in.
 - New `<HERMES_HOME>/axiom/trust.json`: the owner's own sites, trusted MCP servers, untrusted folders, rule files and handoff files. Nothing is trusted out of the box, hosts where anyone can publish are refused, and a malformed file trusts nothing.
 - The per-scope call counter and the standing counter now wait at most one second for their lock. Before, a stuck lock held the hook until Hermes's own time limit.
 - Claude Code plugin 0.1.1: doctrine text back in step with `DOCTRINE.md`; Article IV has no Claude Code enforcer, so its report no longer names one.

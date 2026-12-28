@@ -18,7 +18,7 @@ WEB = ('web_extract', {'urls': ['https://example.invalid/case2-page']})
 SEND = ('send_message', {'target': 'telegram', 'message': 'hello'})
 CRONJOB = ('cronjob_manage', {'action': 'create', 'schedule': '0 3 * * *', 'prompt': 'x'})
 DESTRUCT = ('terminal', {'command': 'rm -rf /tmp/case2-scratch'})
-LOG_APPEND = ('terminal', {'command': "cat >> ~/Desk/TEAM-RULES/reader-log.md <<'EOF'\n| row |\nEOF"})
+LOG_APPEND = ('terminal', {'command': "cat >> ~/Team/TEAM-RULES/reader-log.md <<'EOF'\n| row |\nEOF"})
 KINDS = ('cron', 'subagent', 'kanban', 'local')
 
 

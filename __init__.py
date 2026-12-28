@@ -13,6 +13,8 @@ def register(ctx):
     # children's rows into the root ledger, against the parent's session bindings.
     ledger_home = resolve_state_home(ctx, get_hermes_home)
     enforcer = RelayEnforcer(ctx, ledger_home)   # base Enforcer + bounded relay layer
+    # with approvals off Hermes passes a hold without asking anyone, so an enforced hold becomes a block.
+    enforcer.approvals_fn = lambda: approvals_state(get_hermes_home())[0]
 
     def before(**kw):
         # the owner's message is noted for the persistence write-guard (observer, never raises).

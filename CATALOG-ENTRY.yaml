@@ -3,7 +3,7 @@ title: Axiom Agent
 repo: https://github.com/percyhendrux123-prog/hermes-axiom-agent
 sha: "TBD"
 version: "0.4.2"
-description: "Adds the nine-article Axiom Doctrine, reports enabled enforcer plugins, and enforces Articles I, II and IX itself through pre_tool_call gates: delegation scope, a per-turn taint hold, and a secret/PII guard. Log-only by default. Writes only under <HERMES_HOME>/axiom/; makes no network calls."
+description: "Adds the nine-article Axiom Doctrine, reports enabled enforcer plugins, and enforces Articles I, II and IX itself through pre_tool_call gates: delegation scope, a per-turn taint hold, and a secret/PII guard. Log-only by default. Writes only under <HERMES_HOME>/axiom/ and, for a profile, the root home's axiom/ (relay guard on, or state_home root); makes no network calls."
 maintainer: percyhendrux123-prog
 tier: community
 category: automation

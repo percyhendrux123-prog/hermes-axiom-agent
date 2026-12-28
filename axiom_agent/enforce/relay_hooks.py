@@ -398,8 +398,8 @@ class RelayEnforcer(Enforcer):
             eff = self._fault_effect(tool, a)
             if eff in UNKNOWN_HOLDS:
                 item = {'rule': 'RELAY_ERROR', 'sources': [], 'reason': status}
-                return {'action': 'approve', 'message': hold_message(tool, item),
-                        'rule_key': self._rule_key('unknown', '-', tool, a, tool_call_id, short_id(session_id))}
+                return self._ask(hold_message(tool, item),
+                                 self._rule_key('unknown', '-', tool, a, tool_call_id, short_id(session_id)))
         except Exception:
             pass
         return decision
@@ -480,8 +480,7 @@ class RelayEnforcer(Enforcer):
                 hold = item
         if hold is None:
             return None
-        return {'action': 'approve', 'message': hold_message(tool, hold),
-                'rule_key': self._rule_key(actor, own or '-', tool, args, call_id, short_id(sid))}
+        return self._ask(hold_message(tool, hold), self._rule_key(actor, own or '-', tool, args, call_id, short_id(sid)))
 
     def relay_envelope(self, tool_name='', args=None, session_id='', turn_id='', **_):
         """pre_tool_call, relay enforce only: a handoff from a tainted session goes out as an

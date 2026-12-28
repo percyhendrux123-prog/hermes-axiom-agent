@@ -60,7 +60,7 @@ def rig(tmp_path):
 
 SEND = ('send_message', {'target': 'sms:+15550100', 'message': 'hi'})
 SPEND = ('terminal', {'command': 'stripe refunds create --charge ch_fake'})
-DELETE = ('terminal', {'command': 'rm -rf ~/Desk/clients/fake'})
+DELETE = ('terminal', {'command': 'rm -rf ~/Desk/work/fake'})
 
 
 def call(guard, tool_args, cid='c1', session='s1'):

@@ -41,8 +41,9 @@ import threading
 import time
 import uuid
 
-from .common import (CONFIG_CAP, LOCK_DEADLINE, MONEY_RX, ConfigError, command_text, inner_calls, is_outbound,
-                     lock_bounded, read_capped, read_tail, sha256, tool_base, write_json_atomic)
+from . import shell_read, trust
+from .common import (CONFIG_CAP, LOCK_DEADLINE, MONEY_RX, ConfigError, command_kind, command_text, inner_calls,
+                     is_outbound, is_regular, lock_bounded, only_looks, read_capped, read_tail, sha256, tool_base, write_json_atomic)
 
 CALM_MODES = ('off', 'log', 'enforce')
 DEFAULTS = {
@@ -74,12 +75,8 @@ KIND_LABELS = {'security': 'security', 'breach': 'security', 'login': 'login', '
 CLASS_WORDS = {'send': 'send', 'spend': 'spend money', 'delete': 'delete'}
 
 DELETE_NAME_RX = re.compile(r'(^|_)(delete|remove|trash|purge|destroy|erase|wipe|unlink)(_|$)')
-DELETE_CMD_RX = re.compile(r'(^|[;&|(]\s*|\s)(rm|rmdir|trash|shred|unlink|srm)\s|git\s+clean\s|find\s.*-delete\b|'
-                           r'\bdrop\s+(table|database)\b|\bdelete\s+from\b', re.I)
-SEND_CMD_RX = re.compile(r'\b(imsg\s+send|sendmail|osascript\b.*\bsend\b|hermes\s+send|gh\s+(pr|issue)\s+'
-                         r'(create|comment)|git\s+push)\b', re.I)
-SPEND_CMD_RX = re.compile(r'\bstripe\s+\S*\s*(create|refund|charge|pay|confirm|capture|transfer)|'
-                          r'\b(checkout|payouts?|refunds?)\s+create\b', re.I)
+# Acts named in a command or in code are read by shell_read; these are its kinds as the guard words them.
+CLASS_OF_KIND = {shell_read.SPEND: 'spend', shell_read.MESSAGE: 'send', shell_read.PUBLISH: 'send', shell_read.DELETE: 'delete'}
 
 
 def calm_class(tool: str, args: dict) -> str | None:
@@ -87,14 +84,10 @@ def calm_class(tool: str, args: dict) -> str | None:
     base = tool_base(tool)
     text = command_text(tool, args)
     if text:
-        if SPEND_CMD_RX.search(text):
-            return 'spend'
-        if SEND_CMD_RX.search(text):
-            return 'send'
-        if DELETE_CMD_RX.search(text):
-            return 'delete'
-        return None
-    if MONEY_RX.search(base) and not base.startswith(('get_', 'list_', 'search_', 'read_', 'show_')):
+        kinds = shell_read.command_kinds(text, str(args.get('workdir') or '')) if command_kind(tool) == 'shell' else shell_read.code_kinds(text)
+        classes = {CLASS_OF_KIND[kind] for kind in kinds}
+        return next((c for c in ('spend', 'send', 'delete') if c in classes), None)
+    if MONEY_RX.search(base) and not only_looks(base):
         return 'spend'
     if is_outbound(tool):
         return 'send'
@@ -150,6 +143,8 @@ class AlertFeed:
         db = home / 'plugin-data' / 'front-desk' / 'desk.db'
         if not db.exists():
             return None
+        if not is_regular(db):
+            raise FeedError('front desk unreadable')
         alert_marks = ','.join('?' * len(ALERT_CATEGORIES))
         quiet_marks = ','.join('?' * (len(ALERT_CATEGORIES) + len(ROUTINE_CATEGORIES)))
         try:
@@ -371,7 +366,7 @@ class CalmState:
                     raise ConfigError(f'{STATE_FILE} is malformed') from exc
                 if not isinstance(data, dict):
                     raise ConfigError(f'{STATE_FILE} is malformed')
-                data.pop('slot', None)                       # 2808e73 shape: replaced by 'pending'
+                data.pop('slot', None)                       # older shape: replaced by 'pending'
                 data.setdefault('approvals', [])
                 for key in ('held', 'pending'):
                     if not isinstance(data.get(key), dict):
@@ -425,7 +420,7 @@ class CalmState:
 
 def load_limits(state: Path) -> dict:
     limits = dict(DEFAULTS)
-    text = read_capped(state / 'calm.json')
+    text = read_capped(Path(trust.locked('calm.json') or state / 'calm.json'), owned=True)
     if text:
         try:
             data = json.loads(text)
@@ -447,8 +442,8 @@ def load_limits(state: Path) -> dict:
 
 
 # approvals.mode is read with PyYAML's safe_load, the loader Hermes itself uses
-# (utils.files.fast_safe_load -> yaml.safe_load), never a hand-written parser. Three review rounds
-# (r3, r4, r5) each found a file the hand parser read as ``mode: off`` that PyYAML rejects. Now any
+# (utils.files.fast_safe_load -> yaml.safe_load), never a hand-written parser. A hand parser
+# kept reading some file as ``mode: off`` that PyYAML rejects. Now any
 # load error, a non-mapping document, a missing approvals block or mode, or a mode of any type but
 # bool/str is UNREADABLE: it abstains (counts no approval) and the guard records CALM_CONFIG_UNREADABLE.
 MODE_OFF = 'off'                 # effective Hermes mode is off: no prompt exists, the call is the yes
@@ -539,7 +534,7 @@ def decide(data: dict, *, cls: str, fp: str, now: float, alert, limits: dict, st
         return None
     held = view['held']
     first = held.get(fp)
-    if first is None or now - first > limits['release_window']:
+    if first is None or not 0 <= now - first <= limits['release_window']:     # also a clock that moved back
         if store:
             held[fp] = now
         return {'kind': 'COOL', 'rule': 'CALM_ALERT_COOL', 'wait': math.ceil(limits['cool_seconds'])}
