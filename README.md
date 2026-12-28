@@ -8,7 +8,9 @@ articles have a loaded, enabled enforcer, and enforces three articles itself:
 - **I. The chain of command**: every subagent and kanban worker runs inside a
   scope that is never broader than its parent's.
 - **II. The instruction boundary**: after a turn reads untrusted content,
-  consequential actions in that turn wait for the owner's approval.
+  consequential actions in that turn wait for the owner's approval. Three narrower guards
+  watch what a tainted session sends out in a URL, writes somewhere permanent, or hands to
+  another agent.
 - **IX. Secrets stay secret**: outbound calls carrying a key, token, card number,
   SSN or bank number are blocked; internal logs and handoffs are redacted.
 
@@ -130,6 +132,13 @@ plugins:
         inject: true
         form: compact
         enforcement: log      # off | log | enforce
+        enforce_articles: []  # e.g. [IX]: enforce these while the rest only log
+        egress_guard: log     # off | log | enforce, or per tier: {data, query, pay, reply}
+        persist_guard: log    # off | log | enforce
+        relay_guard: "off"    # off | log | enforce
+        session_enforce: "off"  # see "Session-scoped enforce"
+        calm: log             # off | log | enforce
+        state_home: own       # own | root
 ```
 
 `inject` defaults to `true`; `false` disables context injection, not `/doctrine`.
@@ -237,6 +246,118 @@ approval never becomes a standing allowlist entry. Reading trusted files later i
 the turn does not lower the taint; only a new turn starts clean. Without a turn
 id, taint lasts for the whole session.
 
+#### Session-scoped enforce (`session_enforce`, default off)
+
+Enforces the taint hold for set A (`send`, `pay`, `cron`, `delegate`, `rules`)
+in unwatched sessions only, while `enforcement` stays `log` everywhere else:
+
+```yaml
+session_enforce:
+  mode: log            # off | log | enforce
+  sessions: [cron, subagent]
+  categories: [send, pay, cron, delegate, rules]
+```
+
+The session type comes from Hermes: a turn whose agent platform is `cron`, or
+whose `sessions.source` in `state.db` is `cron`, is a cron session; a turn with a
+parent session id, a `subagent_start` binding, or `sessions.source = subagent` is
+a subagent (a subagent wins over kanban and cron). `sessions` can name only cron
+and subagent, and `categories` only set A, so kanban and local sessions and every
+other hold category keep the global mode. `log` adds `session_kind` and
+`scoped: would_enforce` to the hold row; `enforce` turns that hold into a real
+`HOLD` (`scoped: enforce`). A gate error fails closed only for an in-scope call.
+A malformed value reads as `log` with a `CONFIG_ERROR` row; global
+`enforcement: off` turns it off.
+
+`state_home: root` (default `own`) makes a profile under `<root>/profiles/<p>`
+write its records to the root home, so the delegate-route profiles (where
+`delegate_task` children run) log their calls in the same ledger as the parent.
+
+### Egress guard (Article II, data leaving in a URL; `egress_guard`, default log)
+
+A fetch is a read, but its URL can carry data out. In a session that has read untrusted
+content, this guard looks at the URLs a fetch, `curl`/`wget` or browser call would request, at
+browser clicks, and at the final reply. Each tier has its own setting:
+
+- `data`: a personal number, an email address, an encoded blob or a long value in the URL, on any
+  host that is not the owner's, or a `curl`/`wget` option that can send (body, header, method).
+- `query`: any query value to a host that is not the owner's, a listed research site, or a URL
+  already seen word for word. A host the owner named counts as the owner's choice only from a
+  local session, or from a chat sender listed in `owner_senders` (`["telegram:12345"]`).
+- `pay`: a click, key press or submit while the session is on, or has been on, a payment page. When
+  enforced this is a **block**, never an approval prompt: the owner completes payments by hand.
+- `reply`: images and links in the final reply that would load from someone else's host. When
+  enforced in a tainted session the reply is delivered as plain text without them.
+
+Global `enforcement: enforce` turns every tier on unless it is `off`. An invalid value reads as
+`log` and is recorded. No URL is logged, only a hash of the host. This guard is newer and
+stricter than the rest and does flag some ordinary research: read your own `WOULD_HOLD` rows
+before you enforce it.
+
+### Persistence guard (Article II, writes that outlive the turn; `persist_guard`, default log)
+
+Looks at writes to memory, skills, rules files, handoffs, cron jobs and cards. In a session that
+read untrusted content it holds rules-file and cron writes; memory and skill writes when the
+source could have been addressed to the agent (a file, a message, a browser page, an outside
+MCP server); and any write that repeats six-word runs from the untrusted text or reads like
+instructions to an agent. It is raised to enforce when `enforcement` is `enforce` or `II` is in
+`enforce_articles`. An invalid value is treated as enforce.
+
+### What you trust: `trust.json`
+
+Nothing is trusted out of the box. To name your own sites, servers and files, create
+`<HERMES_HOME>/axiom/trust.json` (every key is optional):
+
+```json
+{
+  "owned_hosts": ["example.com", "*--mysite.netlify.app"],
+  "trusted_mcp_servers": ["my_notes_server"],
+  "untrusted_roots": ["~/Clients"],
+  "rule_paths": ["TEAM-RULES.md"],
+  "handoff_paths": ["/journal.md"]
+}
+```
+
+`owned_hosts` covers a host and its subdomains; `*--site.host` covers named preview builds. Hosts
+where anyone can publish (such as `netlify.app` or `github.io`) are refused. `untrusted_roots` are
+folders whose files count as outside content. `rule_paths` and `handoff_paths` are pieces of a
+path. A malformed file trusts nothing: enforce blocks and log records it. A profile without its own
+file uses the one in `~/.hermes/axiom/`.
+
+### Relay guard (Article II across handoffs; `relay_guard`, default off)
+
+Carries Article II taint across agent handoffs: subagents, kanban cards,
+comments, completions, attachments, the `tool_call` bridge and agent CLIs. Its
+setting is separate: global `enforcement` and `enforce_articles` never raise it,
+and it is read once at load. `log` records only. `enforce` holds a relayed call
+from a tainted or unproven chain and wraps relayed text as evidence (the wrapper
+is a label, not a trust boundary). All relay work runs on one bounded background
+lane: a hook only enqueues, log mode never waits, enforce waits at most 0.2 s and
+then falls back. A full lane drops the job, counts it, and marks the session
+`inherited:observation_lost`. The relay never changes another check's decision
+and never reads or writes the base guard's attribution cache.
+
+Relay rows go to `<HERMES_HOME>/axiom/relay.jsonl` (rotates at 16 MB, one
+generation). The one exception is an enforced `HOLD`, which goes to
+`refusals.jsonl` (Article VI):
+
+- `WOULD_HOLD` (status `WOULD_HOLD_LOG_ONLY`) or `HOLD` (status
+  `HELD_FOR_OWNER_APPROVAL`), rule `BROKEN_CHAIN`, `POWER_GAIN`,
+  `INHERITED_TAINT`, `TAINTED_HANDOFF` or `UNKNOWN_PROVENANCE`, with `actor`,
+  `reason`, `relay_category`, hashed `session` and `rule_key`.
+- `RELAY_SEEN` (rule `ENVELOPE`), `RELAY_LABEL` (rule `CARD`: the card's
+  provenance label), `RELAY_BIND` (rule `SUBAGENT`), `TAINT` (rule
+  `RELAY_CHILD_SUMMARY` or `RELAY_RESULT_UNKNOWN`).
+- `ERROR`: `RELAY_ERROR` (a relay job failed), `RELAY_DROP` (lane full),
+  `RELAY_CONFIG_ERROR` (invalid or unreadable `relay_guard`; treated as off).
+
+Relay state (per-key checkpoints) lives under `~/.hermes/axiom/relay/`, shared by every profile. A
+write that fails leaves a `.dirty` marker, and the key reads as unknown in every
+process until recovered. Clean keys idle 30 days are swept. Not covered: files
+for another agent, MCP or messaging tools that reach agents, browser actions,
+board writes Hermes does not route through a hook, and shell relays it does not
+recognize.
+
 ### Article IX: secret and PII guard
 
 Detected: OpenAI, Anthropic, Stripe secret, GitHub, AWS access, Slack and Google
@@ -260,6 +381,8 @@ line from `<HERMES_HOME>/axiom/protected_patterns.txt`.
 
 All under `<HERMES_HOME>/axiom/`, files 0600, one JSON object per line:
 
+- `trust.json`: optional, written by the owner (above); the plugin only reads it.
+- `relay.jsonl` and `~/.hermes/axiom/relay/`: relay guard rows and checkpoints, when it is on.
 - `refusals.jsonl`: `BLOCK`, `HOLD`, `WOULD_BLOCK`, `WOULD_HOLD`, `ERROR`, with
   `ts`, `article`, `verdict`, `signal` (STOP, CAUTION, WHISPER), `rule`, `tool`,
   `actor` (`owner`, `worker:subagent:<id>`, `worker:kanban:<task>`), a hashed
@@ -277,7 +400,18 @@ Session ids are stored only as a 12-character hash prefix.
 - **Hook availability.** Hermes drops a plugin callback that raises or whose plugin
   host dies (fail open on the host side). The gates catch their own errors and
   fail closed, but they cannot act if Hermes never calls them, including in
-  Hermes's safe-worker mode, which disables plugin hooks.
+  Hermes's safe-worker mode, which disables plugin hooks. A gate waits at most a second for
+  a state lock and then answers itself, so a stuck lock does not hold a call until Hermes's
+  hook time limit.
+- **Other plugins.** Hermes runs every plugin's hook on the call it was given. If another plugin
+  rewrites the arguments, this one has not checked the rewritten version.
+- **Egress and pay clicks.** Not seen: request bodies built in code, data split across calls or
+  hidden in DNS names, URLs assembled at run time, and programs that open their own connection.
+  A tainted network call with no readable URL is logged as `EGRESS_UNPARSED`. A payment page with
+  neither a known address nor a known button label is not recognised.
+- **Persistence guard.** Every chat message counts as the owner's own words here, so text a
+  stranger typed into a shared chat is not treated as untrusted. It reads tool calls and common shell writes. A script that writes a rules
+  file from inside another program is not seen, and a paraphrase shares no six-word run.
 - **Browser actions.** Browser and computer-use tools count as untrusted reads and
   are scanned for secrets as outbound, but they are not held as consequential in a
   tainted turn, so a form submitted through the browser after reading a page is
@@ -296,7 +430,8 @@ Session ids are stored only as a 12-character hash prefix.
   style verb is not treated as outbound.
 - **Detection.** Pattern detection misses secrets with no known shape and no
   keyword nearby, and can flag look-alikes. Use `protected_patterns.txt` for
-  owner-specific values.
+  owner-specific values. Text is matched as written: encoded, split or restyled values are
+  not decoded.
 - **State.** Taint lives in memory per plugin instance; a restart starts it clean.
 - **Hot install.** Restart Hermes after enabling this plugin. On a long-running
   Hermes process that loaded it through `hermes plugins enable` without a
@@ -318,32 +453,56 @@ them so "approve all" looks like the way out. The calm guard watches send, spend
   minutes. The first attempt at each send/spend/delete is held 30 seconds. A retry after that goes
   to the owner as one prompt with the alert warning, under a per-call rule key, so "always" or
   "session" covers that call only.
-- **One at a time.** During an alert only one send/spend/delete may wait for the owner, so
-  "/approve all" can never clear several together.
+- **One at a time.** During an alert only one approval may wait for the owner in this Hermes home,
+  whatever the payload, so "/approve all" can never clear several together. Any other approval
+  prompt already on screen counts as the one waiting (`pre_approval_request`).
+- **No timer clears a wait.** A waiting approval is removed by an exact approval response, a calm
+  call finishing without a prompt and with matching tool, arguments and lifecycle IDs
+  (`post_tool_call`), the waiting process dying (its liveness lock is freed), or `/calm release`
+  when no prompt is on screen. The guard keeps a wait when it sees missing or reused IDs rather
+  than guessing. Reuse detection retains the latest 256 ingress digests per policy view; beyond
+  that history it still relies on the host not repeating the full set of lifecycle IDs.
 - **Logged.** Every pause, cooling, hold and alert-time answer goes to `refusals.jsonl` /
   `ledger.jsonl` (rules `CALM_*`), with an argument hash, never the arguments.
-- **The gate's words, not the attacker's.** The notice names the alert's category only; alert text
-  is never echoed.
-- **Approvals off.** When Hermes approvals are bypassed (`approvals.mode: off`, yolo), no prompt
-  exists: send/spend calls count as the yes for the rate limit, and the 30-second hold is the
-  cooling step.
+- **The gate's words, not the attacker's.** The notice, the logs and the prompt name the alert by a
+  fixed label (security, login, fraud, phishing, money, account, drill); an unknown kind reads
+  "security". Alert text and raw kinds are never echoed.
+- **Alerts are read fresh.** Every check reads the desk and up to the last 1 MiB of `alerts.jsonl`;
+  no cache. Only alerts timed inside the window and not in the future count. If the scan cannot
+  establish there is no alert (for example, the tail is truncated and contains no active match),
+  the guard treats the feed as unreadable and logs `CALM_FEED_ERROR`. Keep `alerts.jsonl` under
+  the scan limit, retaining all entries within the alert window.
+- **Bounded waits.** The guard waits at most 1 second for its state lock. In log mode a busy lock
+  abstains (`CALM_BUSY`); in enforce it fails closed. Files are opened non-blocking, so a FIFO in
+  place of a state file is refused instead of hanging.
+- **Approvals off.** When the guard sees a direct `approvals.mode: off` in `config.yaml`, send/spend
+  calls count as the yes for the rate limit, and the 30-second hold is the cooling step. It uses a
+  bounded, regular-file read and doesn't infer bypass from nested settings, an unreadable file,
+  or runtime overrides such as `--yolo`.
 
 Setting `calm: off | log | enforce` (default `log`: decisions are logged as `WOULD_*`, nothing is
-held). Numbers live in `<HERMES_HOME>/axiom/calm.json` (`rate_max`, `rate_window`, `rate_pause`,
-`alert_window`, `cool_seconds`, `release_window`, `slot_ttl`). `/calm` shows alert state, recent
-approvals and calls cooling. Limits: Hermes approval hooks are observers, so the guard acts in
+held; log mode keeps its own shadow state, so it never changes what enforce would decide). Numbers
+live in `<HERMES_HOME>/axiom/calm.json` (`rate_max` an integer of at least 1, `rate_window`,
+`rate_pause`, `alert_window`, `cool_seconds`, `release_window`, `slot_ttl`; all finite;
+`slot_ttl` clears shadow waits only). `/calm` shows alert state, recent approvals, calls cooling and
+waits; `/calm release` clears waits no prompt shows. Limits: Hermes approval hooks are observers, so the guard acts in
 `pre_tool_call`; it cannot tell a "/approve all" answer from a single one, which is why it keeps
 one consequential approval pending at a time instead. Typed release words are not built; the
 deliberate step is the 30-second wait plus the single prompt.
 
 ## What it will not do
 
-- Make network, subprocess or model calls, or start background work.
-- Read credential stores, message history or tool results. The gates read tool-call
-  arguments in memory and never store them.
+- Make network, subprocess or model calls. The one background thread is the relay guard's
+  bounded queue, and it runs only when `relay_guard` is on.
+- Read credential stores or saved message history.
+- Store what it reads. In memory, the gates read tool-call arguments, tool results, the
+  owner's message and the final reply. They keep hashes of URLs and six-word runs for the
+  session; rows on disk carry rule ids, tool names, categories and hashes.
 - Read files outside `<HERMES_HOME>/axiom/` other than the ones listed next.
 - Import or run another plugin's code, install enforcers or change their settings.
-- Write anywhere but `<HERMES_HOME>/axiom/`.
+- Write anywhere but `<HERMES_HOME>/axiom/`, plus, for a profile, the shared
+  `~/.hermes/axiom/relay/` when the relay guard is on, or the root home's `axiom/` when
+  `state_home: root`.
 - Make any setup safe, compliant or correct merely by adding doctrine text or gates.
 
 ### Files it reads outside its own data
@@ -353,7 +512,10 @@ All read-only, all local, contents never stored or sent:
 - `<HERMES_HOME>/config.yaml`: read as text by the calm guard to find `approvals.mode`.
   Nothing else in it is used or recorded.
 - The kanban board (`kanban.db`, or `HERMES_KANBAN_DB`): one query that matches a worker
-  session to its card.
+  session to its card, and, with the relay guard on, a card's title, body, assignee, parents and
+  workspace.
+- Hermes's `state.db` (or `HERMES_STATE_DB`): one query for a session's `source` value, to tell
+  cron and subagent sessions apart.
 - The front-desk plugin's `plugin-data/front-desk/desk.db`, when present: category, title,
   detail and time of recent escalations, checked for an active alert. Only the category
   name chosen by this plugin is ever shown.
@@ -393,8 +555,10 @@ Work in a local checkout. `axiom_agent/doctrine.py` reads articles and extracts
 compact rules; `context.py` handles caps and additions; `state.py` probes the
 public host API and reads metadata; `service.py` serves the command and context
 hook. `axiom_agent/enforce/` holds the gates: `axiom_delegation_gate.py` (I),
-`axiom_taint_guard.py` (II), `axiom_secret_guard.py` (IX), `common.py` (tool
-classes, state files) and `runtime.py` (hook wiring). The root `__init__.py` only
+`axiom_taint_guard.py`, `axiom_egress_guard.py`, `axiom_write_guard.py` and
+`axiom_relay_guard.py` (II), `axiom_calm_guard.py` (III), `axiom_secret_guard.py` (IX),
+`trust.py` (the owner's lists), `common.py` (tool classes, state files), `runtime.py` and
+`relay_hooks.py` (hook wiring). The root `__init__.py` only
 registers those surfaces. `tests/test_doctrine_enforcers.py` covers secret leaks,
 Luhn traps, privilege escalation and taint downgrade with fake secrets and
 published test card numbers.
@@ -413,6 +577,10 @@ exercise a model turn and `/doctrine` using a throwaway home, never a real one.
 Use invented data and keep local review output out of the public source tree.
 Changes to doctrine wording need explicit review; keep both copies identical.
 `CATALOG-ENTRY.yaml` pins the reviewed full commit submitted to the catalog. Nothing in this repository publishes or updates itself.
+
+## Security
+
+Report a way past a gate privately: see [SECURITY.md](SECURITY.md).
 
 ## License
 
