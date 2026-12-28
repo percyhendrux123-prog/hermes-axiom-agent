@@ -24,14 +24,14 @@ An enforcer counts only when a plugin with exactly one of these names is listed 
 | I | The chain of command | none (doctrine only) |
 | II | The instruction boundary | none (doctrine only) |
 | III | The gate | axiom-axioma, axiom-gatekeeper |
-| IV | Proof over claims | axiom-standing |
+| IV | Proof over claims | none (doctrine only) |
 | V | Trust is earned | axiom-standing |
 | VI | Every refusal is recorded | axiom-tripwire |
 | VII | Work is handed off, not dropped | axiom-handydandy |
 | VIII | Messages follow the owner's rules | axiom-gatekeeper |
 | IX | Secrets stay secret | none (doctrine only) |
 
-Article III counts once when either enforcer is enabled; name both when both are. Articles I, II and IX are always ADVISED, so the most that can show as enforced is six of nine.
+Article III counts once when either enforcer is enabled; name both when both are. Articles I, II, IV and IX are always ADVISED, so the most that can show as enforced is five of nine.
 
 ## What to print
 

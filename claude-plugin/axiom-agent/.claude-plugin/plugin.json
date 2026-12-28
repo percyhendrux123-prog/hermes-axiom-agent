@@ -1,7 +1,7 @@
 {
   "name": "axiom-agent",
   "displayName": "Axiom Agent",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "The nine-article Axiom Doctrine as Claude Code skills, plus a status report of which articles have an enabled enforcer plugin. Enforces nothing itself.",
   "author": {
     "name": "Deploy Axiom"

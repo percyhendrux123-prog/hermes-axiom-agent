@@ -51,7 +51,7 @@ class ManifestTests(unittest.TestCase):
         p = self.plugin
         self.assertEqual(p["name"], "axiom-agent")
         self.assertEqual(p["displayName"], "Axiom Agent")
-        self.assertEqual(p["version"], "0.1.0")
+        self.assertEqual(p["version"], "0.1.1")
         self.assertEqual(p["author"], {"name": "Deploy Axiom"})
         self.assertEqual(p["license"], "MIT")
         self.assertEqual(p["homepage"], p["repository"])
@@ -183,8 +183,8 @@ class StatusTableTests(unittest.TestCase):
 
     def test_doctrine_only_articles_and_ceiling(self):
         table = self.status_table()
-        self.assertEqual({k for k, v in table.items() if not v}, {"I", "II", "IX"})
-        self.assertEqual(sum(1 for v in table.values() if v), 6)
+        self.assertEqual({k for k, v in table.items() if not v}, {"I", "II", "IV", "IX"})
+        self.assertEqual(sum(1 for v in table.values() if v), 5)
 
     def test_status_skill_states_limits(self):
         text = slurp(STATUS_SKILL)

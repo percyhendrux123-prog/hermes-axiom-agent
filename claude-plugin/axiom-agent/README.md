@@ -18,7 +18,7 @@ It is the Claude Code counterpart of [Axiom Agent for Hermes Agent](https://gith
 | I | The chain of command | None: doctrine only |
 | II | The instruction boundary | None: doctrine only |
 | III | The gate | axiom-axioma or axiom-gatekeeper |
-| IV | Proof over claims | axiom-standing |
+| IV | Proof over claims | none (doctrine only) |
 | V | Trust is earned | axiom-standing |
 | VI | Every refusal is recorded | axiom-tripwire |
 | VII | Work is handed off, not dropped | axiom-handydandy |
