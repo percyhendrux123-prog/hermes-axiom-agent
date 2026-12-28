@@ -397,10 +397,10 @@ Session ids are stored only as a 12-character hash prefix.
 
 ### Limits (ADVISED, not ENFORCED)
 
-- **Hook availability.** Hermes drops a plugin callback that raises or whose plugin
-  host dies (fail open on the host side). The gates catch their own errors and
-  fail closed, but they cannot act if Hermes never calls them, including in
-  Hermes's safe-worker mode, which disables plugin hooks. A gate waits at most a second for
+- **Hook availability.** The gates catch their own errors and fail closed in enforce. The
+  Hermes we test on also blocks a call when this hook raises or runs past the time limit; an
+  older Hermes may let it through. Nothing here can act if Hermes never calls the hook,
+  including in Hermes's safe-worker mode, which disables plugin hooks. A gate waits at most a second for
   a state lock and then answers itself, so a stuck lock does not hold a call until Hermes's
   hook time limit.
 - **Other plugins.** Hermes runs every plugin's hook on the call it was given. If another plugin
