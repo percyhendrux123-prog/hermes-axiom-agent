@@ -64,7 +64,7 @@ def _entropy_ok(value: str) -> bool:
     return entropy(value) >= 3.5 and not value.isdigit() and not re.fullmatch(r'[a-z_]+|[A-Z_]+', value)
 
 
-# H86: shapes that sit next to secret words but are not secrets (7-day replay: 23 of 23 hits
+# shapes that sit next to secret words but are not secrets (a 7-day replay of real use: 23 of 23 hits
 # were these): file paths, URLs, owner/repo slugs, dotted code names, file names.
 _NOT_SECRET_SHAPE = re.compile(
     r'^(?:[~./]|.*://)'                               # path or URL
@@ -98,7 +98,7 @@ _RULES = (
     ('SLACK_TOKEN', re.compile(r'\bxox[abposr]-[A-Za-z0-9-]{10,}'), 0, None),
     ('GOOGLE_API_KEY', re.compile(r'\bAIza[0-9A-Za-z_\-]{35}'), 0, None),
     ('BEARER_TOKEN', re.compile(r'(?i)\bbearer\s+([A-Za-z0-9._~+/=\-]{20,})'), 1, _bearer_ok),
-    # H86: the secret word must be a key that is *assigned* (key = v, key: v, "key": "v",
+    # the secret word must be a key that is *assigned* (key = v, key: v, "key": "v",
     # KEY=v, -H 'X-Api-Key: v'), not a word somewhere before a long value. Bare 'auth' is
     # gone: it matched author, auth-wall and GIT_AUTHOR_EMAIL.
     ('GENERIC_SECRET', re.compile(
@@ -107,7 +107,7 @@ _RULES = (
         r'([A-Za-z0-9_\-+/=.]{25,})'), 1, _generic_secret_ok),
     ('SSN', re.compile(r'(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])'), 0, None),
     ('SSN', re.compile(r'(?i)\b(?:ssn|social security(?: number)?)\W{0,5}(\d{9})\b'), 1, None),
-    # H86: not inside an id path or hex run (/groups/3202886589848201/, ...cdbf1796473252000).
+    # not inside an id path or hex run (a group id in a URL, digits inside a hash).
     ('PAN', re.compile(r'(?<![\w/=#.:-])\d(?:[ -]?\d){12,18}(?![\w/-])'), 0, _pan_ok),
     ('ROUTING_NUMBER', re.compile(r'(?i)\b(?:routing|aba|rtn)(?:\s*(?:number|no\.?|#))?\W{0,5}(\d{9})\b'),
      1, _aba_ok),

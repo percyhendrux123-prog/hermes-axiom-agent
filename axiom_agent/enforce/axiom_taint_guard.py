@@ -64,12 +64,13 @@ class TaintBook:
                 del self._turns[key]
 
 
-def judge(book: TaintBook, tool: str, args: dict, session_id, turn_id) -> tuple[str, Any]:
+def judge(book: TaintBook, tool: str, args: dict, session_id, turn_id,
+          own_task: str | None = None) -> tuple[str, Any]:
     """('hold', sources) for a consequential call in a turn already tainted, ('mark', source) for an
     untrusted read, else ('pass', None). Marks the book as a side effect of an untrusted read; a
     read that is itself consequential (``curl ... > file``) in a tainted turn is still held."""
     before = book.sources(session_id, turn_id)
-    source = untrusted_source(tool, args)
+    source = untrusted_source(tool, args, own_task)
     if source:
         book.mark(session_id, turn_id, source, tool)
     if before and is_consequential(tool, args):
@@ -77,6 +78,19 @@ def judge(book: TaintBook, tool: str, args: dict, session_id, turn_id) -> tuple[
     if source:
         return 'mark', source
     return 'pass', None
+
+
+# results that come back from another agent are information, never orders (Article II).
+RESULT_SOURCES = {'delegate_task': 'subagent'}
+
+
+def mark_result(book: TaintBook, tool: str, session_id, turn_id) -> str | None:
+    """post_tool_call side: taint the turn when a tool's RESULT is another agent's output
+    (a delegate's summary may relay what the child read). Returns the source kind marked."""
+    source = RESULT_SOURCES.get(tool)
+    if source:
+        book.mark(session_id, turn_id, source, tool)
+    return source
 
 
 def hold_message(tool: str, sources: list[str]) -> str:

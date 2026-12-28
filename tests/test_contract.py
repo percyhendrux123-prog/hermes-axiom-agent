@@ -53,7 +53,7 @@ def test_catalog_is_a_draft_with_only_the_registered_capabilities():
     assert entry['sha'] == 'TBD' or re.fullmatch('[0-9a-f]{40}', entry['sha'])
     assert entry['maintainer'] == 'percyhendrux123-prog'
     assert entry['name'] == manifest['name']
-    assert entry['version'] == manifest['version'] == '0.2.0'
+    assert entry['version'] == manifest['version'] == '0.4.2'
     assert 'enforces articles i, ii and ix' in entry['description'].lower()
     assert 'log-only by default' in entry['description'].lower()
     assert entry['capabilities'] == {'provides_tools': [], 'provides_hooks': manifest['provides_hooks'],
@@ -62,12 +62,17 @@ def test_catalog_is_a_draft_with_only_the_registered_capabilities():
 
 def test_enforcers_are_stdlib_only_and_never_reach_the_network_or_a_shell():
     allowed = {'collections', 'dataclasses', 'datetime', 'fcntl', 'fnmatch', 'hashlib', 'json', 'math',
-               'os', 'pathlib', 're', 'sqlite3', 'stat', 'threading', 'time', 'typing', 'uuid'}
+               'os', 'pathlib', 're', 'sqlite3', 'stat', 'threading', 'time', 'typing', 'uuid',
+               'urllib.parse', 'shlex'}  # URL parsing only; shlex tokenises only; urlopen stays banned
+    # the calm guard reads approvals.mode with PyYAML's safe_load, the same public loader Hermes
+    # itself uses (it ships with Hermes, so no manifest dependency). Only that file, and an ImportError
+    # there abstains (no approval counted). Every other enforcer stays stdlib-only.
+    extra = {'axiom_calm_guard.py': {'yaml'}}
     for path in sorted((ROOT / 'axiom_agent' / 'enforce').glob('*.py')):
         tree = ast.parse(path.read_text(encoding='utf-8'))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
-                assert all(name.name in allowed for name in node.names), path.name
+                assert all(name.name in allowed | extra.get(path.name, set()) for name in node.names), path.name
             elif isinstance(node, ast.ImportFrom) and node.level == 0:
                 assert node.module in allowed, (path.name, node.module)
             elif isinstance(node, ast.Call):

@@ -81,7 +81,7 @@ def test_labels_rise_only_on_evidence():
     api = module()
     arts = {a.number: a for a in api.load_doctrine().articles}
     everything = {'hermes-axioma', 'hermes-gatekeeper', 'standing', 'tripwire', 'handydandy', 'axl-gate'}
-    # H73: an advisor, a nudge and a fail-open recorder are never more than LOADED.
+    # an advisor, a nudge and a fail-open recorder are never more than LOADED.
     assert api.article_state(arts['III'], everything) == 'LOADED (axioma: advisor; gatekeeper)'
     assert api.article_state(arts['VI'], everything) == 'LOADED (tripwire: recorder)'
     assert api.article_state(arts['VII'], everything) == 'LOADED (handydandy: nudge)'

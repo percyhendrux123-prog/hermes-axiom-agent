@@ -170,7 +170,7 @@ def test_tool_classification():
     assert norm('connectors__gmail__send_email') == 'gmail__send_email'
     assert norm(None) == ''
     assert common.is_outbound('send_message')
-    assert common.is_outbound(norm('mcp__pkfit_coachapp__reply_to_checkin'))
+    assert common.is_outbound(norm('mcp__crm__reply_to_checkin'))
     assert common.is_outbound('gmail__send_email')
     assert not common.is_outbound('gmail__read_email')
     assert not common.is_outbound('list_messages')
@@ -391,7 +391,7 @@ def test_off_mode_does_nothing(home):
 def test_outbound_secret_is_blocked_and_only_its_hash_is_logged(home):
     enforcer = make(home)
     secret = FAKE['GITHUB_TOKEN']
-    result = enforcer.gate('mcp__pkfit_coachapp__send_message', {'text': f'here {secret} and 4111111111111111'},
+    result = enforcer.gate('mcp__crm__send_message', {'text': f'here {secret} and 4111111111111111'},
                            session_id='sess-1', turn_id='t1', tool_call_id='c1')
     assert result['action'] == 'block' and 'STOP' in result['message'] and 'Article IX' in result['message']
     (event,) = records(home, 'refusals.jsonl')
@@ -654,16 +654,16 @@ def test_kanban_worker_sessions_are_found_on_the_board_without_env(home, monkeyp
     blocked = enforcer.gate('send_message', {'text': 'x'}, session_id='local-worker-1', turn_id='t')
     assert blocked['action'] == 'block' and 'kanban:unassigned' not in blocked['message']
     assert records(home, 'refusals.jsonl')[-1]['actor'] == 'worker:kanban:t_aaaa11'
-    assert enforcer.gate('send_message', {'text': 'x'}, session_id='percy-chat', turn_id='t') is None
+    assert enforcer.gate('send_message', {'text': 'x'}, session_id='owner-chat', turn_id='t') is None
     # A "not kanban" answer is cached briefly, then checked again (a late admission is still found).
     kanban_board_add = __import__('sqlite3').connect(home / 'kanban.db')
     kanban_board_add.execute("INSERT INTO task_events (task_id, kind, payload) VALUES "
-                             "('t_bbbb22', 'owner_admitted', ?)", (json.dumps({'session_id': 'percy-chat'}),))
+                             "('t_bbbb22', 'owner_admitted', ?)", (json.dumps({'session_id': 'owner-chat'}),))
     kanban_board_add.commit()
     kanban_board_add.close()
-    assert enforcer.gate('send_message', {'text': 'x'}, session_id='percy-chat', turn_id='t') is None
+    assert enforcer.gate('send_message', {'text': 'x'}, session_id='owner-chat', turn_id='t') is None
     monkeypatch.setattr('axiom_agent.enforce.runtime.NEGATIVE_TTL', 0.0)
-    assert enforcer.gate('send_message', {'text': 'x'}, session_id='percy-chat', turn_id='t')['action'] == 'block'
+    assert enforcer.gate('send_message', {'text': 'x'}, session_id='owner-chat', turn_id='t')['action'] == 'block'
     monkeypatch.setattr('axiom_agent.enforce.runtime.MAX_CHILDREN', 1)
     enforcer.gate('read_file', {'path': 'x'}, session_id='another', turn_id='t')
     assert list(enforcer.kanban_cache) == ['another']

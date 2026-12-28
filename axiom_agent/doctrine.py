@@ -55,7 +55,7 @@ def load_doctrine() -> Doctrine:
 
 SELF = 'hermes-axiom-agent'
 # What each enforcer can prove, from its own manifest. Only a 'gate' blocks a tool call; the
-# others never refuse anything, so being loaded is the most they can show (H73).
+# others never refuse anything, so being loaded is the most they can show.
 ROLES = {
     SELF: 'gate',                    # pre_tool_call gates for I, II, IX (enforcement setting)
     'hermes-axioma': 'advisor',      # manifest: "Advisor, not a gate."
@@ -108,13 +108,13 @@ def live_refusals(home) -> set[str] | None:
 
 def article_state(article: Article, active: set[str], builtin: str | None = None,
                   refused: set[str] | None = frozenset(), tested: bool | None = None) -> str:
-    """LOADED / TESTED / ENFORCED from evidence, never from a plugin being loaded (H73).
+    """LOADED / TESTED / ENFORCED from evidence, never from a plugin being loaded.
 
     LOADED: an enforcer is on, but it is not a gate, or the gate is only logging.
     TESTED: this plugin's gate is in enforce mode and its named test ships with it.
     ENFORCED: TESTED plus a real BLOCK/HOLD for this article in its own refusal record.
     ADVISED: nothing is on."""
-    if isinstance(builtin, dict):  # H86: per-article modes
+    if isinstance(builtin, dict):  # per-article modes
         builtin = builtin.get(article.number, 'log')
     if tested is None:
         tested = GATE_TEST.is_file()
