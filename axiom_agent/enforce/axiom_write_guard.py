@@ -35,7 +35,7 @@ import re
 import threading
 
 from . import shell_read, trust
-from .common import (FILE_WRITE_TOOLS, STATE_DIRNAME, command_kind, command_text, is_read_only, is_read_only_command, shell_write_targets,
+from .common import (FILE_WRITE_TOOLS, READ_ONLY_COMMANDS, STATE_DIRNAME, command_kind, command_text, is_read_only, is_read_only_command, shell_write_targets,
                      spellings, tool_base, written_files)
 
 # ---- persistent targets --------------------------------------------------------------------------
@@ -239,7 +239,8 @@ def _code_changes_gate(code: str, gate) -> bool:
     blank, _literals = shell_read.read_code(code)
     parts, last = [], 0
     for start, end, text, whole in shell_read.literal_runs(code, blank):
-        if whole and start >= last:
+        reads = text[:1] == "'" and text.split("'")[1] in READ_ONLY_COMMANDS - {'sort'}      # ['cat', os.path.expanduser(...)]
+        if (whole or reads) and start >= last:
             if _shell_changes_gate(text, gate):
                 return True
             parts.append(code[last:start])
@@ -331,7 +332,10 @@ def _only_reads(cmd, gate) -> bool:
         return False
     path = os.path.expanduser(shell_read._join(cmd.cwd or gate.workdir, cmd.plain()[0]))
     text = shell_read._script_text(path) if os.path.isabs(path) else ''
-    return bool(text) and len(text) < shell_read.SCRIPT_CAP and not _CODE_CHANGES_RX.search(text)
+    if not text or len(text) >= shell_read.SCRIPT_CAP:
+        return False
+    blank, _literals = shell_read.read_code(text)
+    return not any(blank[m.start()] == text[m.start()] for m in _CODE_CHANGES_RX.finditer(text))      # a comment changes nothing
 
 
 def _shell_changes_gate(text: str, gate) -> bool:

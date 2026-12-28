@@ -425,10 +425,15 @@ class _Reader:
         elif INTERPRETER_RX.match(program):
             cmd.stdin = cmd.stdin or self._script(cmd, cmd.plain()[:1])
         elif program in ('find', 'fd'):
-            for k, word in enumerate(args):
-                if word in ('-exec', '-execdir', '-ok', '-x', '--exec'):
-                    self._emit(Command([]), [(w, True) for w in args[k + 1:] if w not in (';', '+')], depth + 1)
-                    return
+            clause = None                                    # each -exec up to its own ; or +
+            for word in args + [';']:
+                if clause is None:
+                    clause = [] if word in ('-exec', '-execdir', '-ok', '-okdir', '-x', '-X', '--exec', '--exec-batch') else None
+                elif word in (';', '+'):
+                    self._emit(Command([]), [(w, True) for w in clause], depth + 1)
+                    clause = None
+                else:
+                    clause.append(word)
 
     def _script(self, cmd: Command, names) -> str:
         """The text of a script this same command wrote a moment ago."""
@@ -456,10 +461,10 @@ class _Reader:
 
 def _said(cmd: Command) -> str:
     """What echo or printf prints, without its own options."""
-    k = 0
-    while k < len(cmd.args) and re.match(r'^-[neE]{1,3}$', cmd.args[k]):
+    k, args = 0, cmd.args
+    while k < len(args) and re.match(r'^-[neE]{1,3}$', args[k]):
         k += 1
-    return ' '.join(cmd.args[k:])
+    return ' '.join(args[k:])
 
 
 _LAST: list = [None, None]     # the last text read: several gates ask about the same call
@@ -538,8 +543,9 @@ _CURL_LONG_TAKES = {'data', 'data-raw', 'data-binary', 'data-urlencode', 'data-a
                     'cert', 'key', 'config', 'resolve', 'range', 'upload-file', 'request', 'url', 'oauth2-bearer', 'dump-header'}
 
 
-def _curl_method(args: list) -> str:
-    method, get, body, upload, i = '', False, False, False, 0
+def _curl(args: list) -> tuple[str, list]:
+    """(method, the addresses asked for). What an option carries, such as form data, is not an address."""
+    method, get, body, upload, i, urls = '', False, False, False, 0, []
     while i < len(args):
         word = args[i]
         i += 1
@@ -548,7 +554,9 @@ def _curl_method(args: list) -> str:
             if not eq and name in _CURL_LONG_TAKES:
                 value = args[i] if i < len(args) else ''
                 i += 1
-            if name == 'request':
+            if name == 'url':
+                urls.append(value)
+            elif name == 'request':
                 method = value.upper()
             elif name == 'get':
                 get = True
@@ -567,13 +575,15 @@ def _curl_method(args: list) -> str:
                     if ch == 'X':
                         method = value.strip('=').upper()
                     break
-    return method or ('GET' if get else 'POST' if body else 'PUT' if upload else 'GET')
+        else:
+            urls.append(word)
+    return method or ('GET' if get else 'POST' if body else 'PUT' if upload else 'GET'), urls
 
 
 def _http_method(cmd: Command) -> str:
     program, args = cmd.program, cmd.args
     if program == 'curl':
-        return _curl_method(args)
+        return _curl(args)[0]
     if program == 'wget':
         for k, word in enumerate(args):
             if word.startswith('--method'):
@@ -668,10 +678,10 @@ def _deletes(program: str, words: list) -> bool:
     return any(w in ('rm', 'rmi', 'delete', 'prune') or program == 'aws' and w.startswith(('delete-', 'terminate-')) for w in words[:3])
 
 
-def _scratch(cmd: Command) -> bool:
+def _scratch(cmd: Command, files=None) -> bool:
     """Every file it empties is a temporary one, or a log beside the work."""
-    paths = [os.path.normpath(_join(cmd.cwd, w)) for w in cmd.writes]
-    return all(p.startswith(_SCRATCH) or p.endswith('.log') and not p.startswith(('/', '~', '$', '..')) for p in paths)
+    paths = [os.path.normpath(_join(cmd.cwd, w)) for w in (cmd.writes if files is None else files)]
+    return bool(paths) and all(p.startswith(_SCRATCH) or p.endswith('.log') and not p.startswith(('/', '~', '$', '..')) for p in paths)
 
 
 def _kind(cmd: Command) -> str | None:
@@ -681,7 +691,8 @@ def _kind(cmd: Command) -> str | None:
     if {'--help', '-h'} & set(args) and program not in _SQL_TOOLS | {'curl', 'wget', 'gsutil'} and program not in _DELETERS or program == 'man':
         return None
     if program in ('curl', 'wget', 'http', 'https', 'xh', 'xhs'):
-        target = ' '.join(args)
+        # an address is a bare word; key=value and what an option carries are data
+        target = ' '.join(_curl(args)[1] if program == 'curl' else [w for w in args if not w.startswith('-') and '=' not in w.split('://')[0]])
         spend, send = _STRIPE_URL.search(target), _SEND_HOSTS.search(target)
         if (spend or send) and _http_method(cmd) in _WRITES:
             return SPEND if spend else MESSAGE
@@ -720,11 +731,13 @@ def _kind(cmd: Command) -> str | None:
     if program == 'find' and '-delete' in args:
         return DELETE
     if program == 'truncate' and any(w in ('0', '-s0', '--size=0') for w in args):
-        return DELETE
+        return None if _scratch(cmd, [w for w in words if w != '0']) else DELETE
     if program == 'mv' and any('/.Trash' in w for w in words):
         return DELETE
-    if program in ('cp', 'cat') and cmd.truncates and '/dev/null' in words or program == 'cp' and words[:1] == ['/dev/null']:
-        return DELETE
+    if program == 'cat' and cmd.truncates and '/dev/null' in words:
+        return None if _scratch(cmd) else DELETE
+    if program == 'cp' and words[:1] == ['/dev/null']:
+        return None if _scratch(cmd, words[1:]) else DELETE
     if program in (':', 'true') and cmd.truncates and not _scratch(cmd):
         return DELETE
     if program in _SQL_TOOLS and _SQL_DELETE.search(cmd.stdin) or program not in _TEXT_PROGRAMS and any(
@@ -766,9 +779,11 @@ def script_kinds(cmds: list, folder: str = '') -> set:
         if not SCRIPT_RX.search(path):
             continue
         path = os.path.expandvars(os.path.expanduser(_join(cmd.cwd or folder, path)))
-        text = _script_text(path) if os.path.isabs(path) else ''
+        if not os.path.isabs(path):
+            continue
+        left -= 1                                            # an empty or unreadable file costs a look too
+        text = _script_text(path)
         if text:
-            left -= 1
             as_shell = shell or path.endswith(('.sh', '.bash', '.zsh', '.command'))
             reader = _Reader()
             if as_shell:
@@ -805,7 +820,9 @@ _CODE_SPEND = re.compile(
     r'\bstripe\.(?:refunds|charges|payouts|transfers|paymentIntents|payment_intents|invoices)\.(?:create|confirm|capture|pay)\s{0,20}\(', re.I)
 _POSTS = re.compile(r'\b(requests|httpx|session|client)\.(?:post|put|patch)\s{0,20}\(|\b(?:fetch|urlopen)\s{0,20}\(', re.I)
 _POST_BODY = re.compile(r'\bdata\s{0,20}=|\bmethod\s{0,20}:\s{0,20}[\'"](?:POST|PUT|PATCH)', re.I)
-_MAIL = re.compile(r'\bsmtplib\.SMTP|\bfrom\s{1,8}smtplib\s{1,8}import\b|\.sendmail\s{0,20}\(')
+# Opening a mail server or handing it a message. The import alone sends nothing.
+_MAIL = re.compile(r'\bsmtplib\.SMTP(?:_SSL)?\s{0,20}\(|\.sendmail\s{0,20}\(')
+_MAIL_NAMED = re.compile(r'\bSMTP(?:_SSL)?\s{0,20}\(|\.send_message\s{0,20}\(')
 _URL_ARG = re.compile(r'\s{0,40}(?:[\w.]{1,60}\(\s{0,40})?(?:url\s{0,8}=\s{0,8})?')
 _LOCAL_URL = re.compile(r'https?://(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::[\w${}]{1,40})?(?:[/?#]|$)|/(?![/\\])', re.I)
 _CODE_DELETE = re.compile(
@@ -967,7 +984,7 @@ def code_kinds(code: str, depth: int = 0, script: bool = False) -> set:
     blank, literals = read_code(code)
     if _CODE_SPEND.search(blank):
         found.add(SPEND)
-    if _MAIL.search(blank) or _posts(code, blank) and (not script or _SEND_HOSTS.search(code)):
+    if _MAIL.search(blank) or 'smtplib' in blank and _MAIL_NAMED.search(blank) or _posts(code, blank) and (not script or _SEND_HOSTS.search(code)):
         found.add(MESSAGE)
     if _CODE_DELETE.search(blank) or any(_SQL_START.search(x.text) for x in literals if not x.shown):
         found.add(DELETE)

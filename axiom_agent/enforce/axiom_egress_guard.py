@@ -880,10 +880,15 @@ CODE_LOOK_CAP = 50_000
 
 def only_looks(code: str) -> bool:
     """True when browser code provably does nothing but navigate, read and print."""
-    if len(code) > CODE_LOOK_CAP or CLICK_RX.search(code):
+    if len(code) > CODE_LOOK_CAP:
         return False
     try:
         tree = ast.parse(code)
+        for node in ast.walk(tree):                            # words it only prints press nothing
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'print':
+                node.args = [a for a in node.args if not (isinstance(a, ast.Constant) and isinstance(a.value, str))]
+        if CLICK_RX.search(ast.unparse(tree)):
+            return False
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
     for node in ast.walk(tree):

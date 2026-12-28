@@ -126,7 +126,10 @@ class SkillsOnlyTests(unittest.TestCase):
             self.assertIsNone(re.search(r"^!`|```!", text, re.M), path)
 
     def test_no_private_data_in_plugin_files(self):
-        pattern = re.compile(r"/(?:Users|home)/[a-z]\w+|@(?!deploy-axiom-agent\b)[\w.-]+\.(com|org|net)|sk-[A-Za-z0-9]{10,}")
+        # The person building this is found by the name of their home folder, so no name is written here.
+        me = os.path.basename(os.path.expanduser("~"))
+        me = re.escape(me) + "|" if len(me) > 4 and me != "runner" else ""
+        pattern = re.compile(me + r"/(?:Users|home)/\w+|@(?!deploy-axiom-agent\b)[\w.-]+\.(com|org|net)|sk-[A-Za-z0-9]{10,}")
         for root, _, files in os.walk(PLUGIN):
             for name in files:
                 if name.endswith(".png"):

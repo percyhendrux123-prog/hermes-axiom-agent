@@ -202,7 +202,7 @@ manifest, an unexpected exception) blocks the call and is recorded: the gates
 fail closed. In `log`, the same error is recorded and the call proceeds.
 
 When `trust.json`, `scopes.json`, `protected_patterns.txt` or the `enforcement` setting cannot be
-used while any guard is on `enforce` (an article in `enforce_articles`, a tier of `egress_guard`,
+used while `enforcement` is `log` and a guard is on `enforce` by itself (an article in `enforce_articles`, a tier of `egress_guard`,
 `persist_guard`, or `session_enforce` for a session it covers), only plain local reads run until it
 is fixed. What the session read meanwhile still counts as read.
 
@@ -574,7 +574,8 @@ All read-only, all local, contents never stored or sent:
   session to its card, and, with the relay guard on, a card's title, body, assignee, parents and
   workspace.
 - A script file that a command is about to run (`bash x.sh`, `python3 y.py`): up to 64 KB, at most eight
-  per command, to tell whether it sends or spends.
+  per command, to tell whether it sends or spends; and a script pointed at the gate's own files, to tell
+  whether it changes them.
 - `/etc/hermes-axiom-agent/`, when an administrator made it.
 - Hermes's `state.db` (or `HERMES_STATE_DB`): one query for a session's `source` value, to tell
   cron and subagent sessions apart.

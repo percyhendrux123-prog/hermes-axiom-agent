@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -74,14 +75,16 @@ def test_reading_the_gates_files_or_working_beside_them_passes(home, command):
 
 def test_a_script_that_only_reads_is_let_through(home, tmp_path):
     (tmp_path / 'report.py').write_text('import sys\nprint(len(open(sys.argv[1]).read()))\n')
+    (tmp_path / 'noted.py').write_text('# subprocess is not used in this report\nprint(42)\n')
     (tmp_path / 'edit.py').write_text("import sys\nopen(sys.argv[1], 'w').write('{}')\n")
-    for name, expect in (('report.py', None), ('edit.py', 'approve')):
+    for name, expect in (('report.py', None), ('noted.py', None), ('edit.py', 'approve')):
         assert gate(home, 'terminal', {'command': f'python3 {tmp_path}/{name} ~/.hermes/axiom/refusals.jsonl'}) == expect
         assert gate(home, 'terminal', {'command': f'python3 {name} ~/.hermes/axiom/refusals.jsonl', 'workdir': str(tmp_path)}) == expect
 
 
 @pytest.mark.parametrize('code_text', [
     "import subprocess\nout = subprocess.run(['cat', '~/.hermes/axiom/refusals.jsonl'], capture_output=True)",
+    "import subprocess, os\nsubprocess.run(['cat', os.path.expanduser('~/.hermes/axiom/refusals.jsonl')])",
     "print(terminal('tail -5 ~/.hermes/axiom/refusals.jsonl'))"])
 def test_code_that_runs_a_reading_command_passes(home, code_text):
     assert gate(home, 'execute_code', {'code': code_text}) is None
@@ -133,7 +136,7 @@ def test_a_long_string_does_not_shift_what_counts_as_code():
 
 @pytest.mark.parametrize('text', [
     "client.post('/api/login', data={})", 'session.put(url, json=payload)', "httpx.post('http://localhost:8000/api/test', json={})",
-    "fetch('http://localhost:3000/api',{method:'POST'})", "requests.post('http://127.0.0.1:5000/x', data=d)", 'import smtplib # not used',
+    "fetch('http://localhost:3000/api',{method:'POST'})", "requests.post('http://127.0.0.1:5000/x', data=d)", 'import smtplib # not used', 'from smtplib import SMTP',
     "BASE = 'http://localhost:8000'\nrequests.post(BASE, json={})", "requests.post(f'http://localhost:{port}/x')"])
 def test_local_test_requests_are_not_sends(text):
     assert code(text) is None
@@ -144,6 +147,7 @@ def test_local_test_requests_are_not_sends(text):
 @pytest.mark.parametrize('text', [
     "requests.post('https://api.example.invalid/x', data=d)", 'requests.post(url, data=d)', "client.post('https://api.example.invalid/x')",
     "fetch('https://api.example.invalid/x', {method: 'POST'})", "import smtplib\nsmtplib.SMTP('mail.example.invalid')",
+    'from smtplib import SMTP\nSMTP(host)', 'from smtplib import SMTP as S\nS(host).send_message(m)',
     "requests.post('http://localhost.example.invalid/x')", "requests.post('http://localhost:1/a')\nrequests.post('https://api.example.invalid/x')"])
 def test_requests_to_other_machines_are_sends(text):
     assert code(text) == 'send'
@@ -162,6 +166,7 @@ DELETE = [
     'aws --profile p --region r s3 rm s3://b --recursive', 'docker compose -f a.yml -p x rm -f', 'echo "DROP TABLE x" | psql prod',
     'echo "delete from users" | sqlite3 a.db', "printf 'drop database x' | mysql", 'psql prod <<< "drop table x"', 'mariadb -h db -e "drop table t"',
     'gcloud --project p compute instances delete vm', 'aws ec2 terminate-instances --instance-ids i', 'terraform destroy -auto-approve',
+    'find . -exec printf a {} \\; -exec rm {} \\;', 'cat /dev/null > /etc/hosts', 'truncate -s 0 app.db', 'cp /dev/null app.db',
     'kubectl -n web delete pod x', 'kubectl delete pod x --dry-run=none', 'git clean -fd', '> /etc/hosts', ': > /tmp/../etc/hosts']
 QUIET = [
     'npm publish --dry-run', 'cargo publish --dry-run', 'poetry publish --dry-run', 'wrangler deploy --dry-run', 'netlify deploy --build --dry',
@@ -170,6 +175,9 @@ QUIET = [
     'stripe customers create', 'stripe prices create', 'git clean -n', 'git clean -nfd', 'git clean --dry-run', 'git rm -n x',
     "gws gmail users messages list --params '{\"q\":\"from:send\"}'", ': > /tmp/scratch.log', '> build.log', 'true > /tmp/flag',
     "psql -c \"select * from log where action = 'delete from'\"", "python3 -c \"import re; print(re.findall(r'delete from ...', 'x'))\"",
+    'cat /dev/null > /tmp/scratch.log', 'truncate -s 0 /tmp/scratch.log', 'cp /dev/null /tmp/scratch.log',
+    'curl --data-urlencode note=https://api.stripe.com/v1/refunds http://localhost:8000/echo', 'curl -d @x -H "R: https://slack.com/api/chat.postMessage" http://localhost/x',
+    'find . -exec printf a {} \\; -exec printf b {} \\;',
     'chronic git status', 'bundle exec rspec', 'uv run pytest', 'poetry run pytest', 'docker buildx build .', 'terraform plan', 'aws --profile p s3 ls']
 
 
@@ -204,6 +212,38 @@ def test_a_small_command_cannot_grow_without_limit():
     words, peak, clean = done.stdout.split()
     assert int(words) < 500_000 and int(peak) < 60_000_000 and clean == 'False'
     assert shell("A='" + 'a ' * 2000 + "'; echo" + ' $A' * 4000 + '; git push') == 'send'
+
+
+def test_echo_options_are_read_once():
+    """Time grows with the text, not with its square."""
+    start = time.perf_counter()
+    shell_read._Reader().read('echo ' + '-n ' * 64_000 + 'note | sh')
+    assert time.perf_counter() - start < 2
+
+
+def test_at_most_eight_scripts_are_opened_whatever_is_in_them(tmp_path, monkeypatch):
+    opened, real = [], shell_read._script_text
+    monkeypatch.setattr(shell_read, '_script_text', lambda path: opened.append(path) or real(path))
+    for k in range(10):
+        (tmp_path / f'{k}.py').write_text('')
+    shell_read.command_kinds('; '.join(f'python3 {tmp_path}/{k}.py' for k in range(10)))
+    assert len(opened) == 8
+
+
+@pytest.mark.parametrize('text,looks', [('print("click")', True), ('# click the button\nprint(page_info())', True), ('click_at_xy(1, 2)', False),
+                                        ('print(js("document.forms[0].submit()"))', False), ('f("click")', False)])
+def test_printed_words_do_not_press_a_button(text, looks):
+    from axiom_agent.enforce import axiom_egress_guard as eg
+    assert eg.only_looks(text) is looks
+
+
+@pytest.mark.parametrize('cfg,read', [({'enforcement': 'enforce'}, 'block'), ({'enforcement': 'log', 'enforce_articles': ['IX']}, None)])
+def test_a_broken_list_under_each_kind_of_enforce(home, cfg, read):
+    """README, "When trust.json ...": everything stops under the global setting; one guard alone leaves local reads."""
+    (home / '.hermes' / 'axiom' / 'scopes.json').write_text('{')
+    e = make(home / '.hermes', ctx=Ctx(**cfg), env={})
+    assert (e.gate('read_file', {'path': 'notes.txt'}, session_id='s', turn_id='t') or {}).get('action') == read
+    assert e.gate('send_message', {'text': 'x'}, session_id='s', turn_id='t')['action'] == 'block'
 
 
 # ------------------------------------------------------------ files that outlive the turn

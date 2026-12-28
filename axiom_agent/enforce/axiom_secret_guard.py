@@ -125,9 +125,9 @@ _SSN_DASHED = re.compile(r'\d{3}-\d{2}-\d{4}')
 
 
 # A secret word used as a key that is assigned: ``x_api_key = ``, ``"client-secret": "``, ``\\"token\\": \\"``. Every run is
-# bounded, and nothing is matched in front of the word, so one pass over the text is enough.
+# bounded and never given back (``+``), and nothing is matched in front of the word, so one pass over the text is enough.
 _GENERIC_KEY = (r'(?i)(?:api[_-]?key|secret|token|passw(?:or)?d|credentials?|private[_-]?key|'
-                r'auth[_-]?(?:key|token)|access[_-]?key)[\w-]{0,200}\\{0,2}[\'"]?[ \t]{0,200}[:=][ \t]{0,200}\\{0,2}[\'"]?')
+                r'auth[_-]?(?:key|token)|access[_-]?key)[\w-]{0,200}+\\{0,2}[\'"]?[ \t]{0,200}+[:=][ \t]{0,200}+\\{0,2}[\'"]?')
 _GENERIC_VALUE = r'[A-Za-z0-9_\-+/=.]'
 
 # (rule id, pattern, group to redact, validator on the redacted text)
