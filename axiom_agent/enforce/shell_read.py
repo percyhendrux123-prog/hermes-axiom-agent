@@ -593,10 +593,8 @@ def _addresses(cmd: Command) -> list:
     words = _verbs(cmd)
     if cmd.program == 'wget':
         return words
-    # http [METHOD] URL [items]. The word after the method, else the first that can be an address: the value of an option
-    # this file does not know (``--default-scheme https``) is not taken for it.
-    at = next((k + 1 for k, w in enumerate(words) if w in _METHODS), 0)
-    return next(([w] for w in words[at:] if re.search(r'[./:]', w)), words[at:at + 1])
+    # http [METHOD] URL [items]: never an item, whatever address it carries
+    return words[1:2] if words[:1] and words[0].upper() in _METHODS else words[:1]
 
 
 _METHODS = {'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'}

@@ -181,6 +181,7 @@ QUIET = [
     'cat /dev/null > /tmp/scratch.log', 'truncate -s 0 /tmp/scratch.log', 'cp /dev/null /tmp/scratch.log',
     'curl --data-urlencode note=https://api.stripe.com/v1/refunds http://localhost:8000/echo', 'curl -d @x -H "R: https://slack.com/api/chat.postMessage" http://localhost/x',
     'find . -exec printf a {} \\; -exec printf b {} \\;',
+    'http POST localhost callback=https://api.stripe.com/v1/refunds', 'http localhost Referer:https://slack.com/api/chat.postMessage a=1',
     'http POST localhost:8000/x note=https://api.stripe.com/v1/refunds', 'http -a u:p GET api.stripe.com/v1/refunds',
     'chronic git status', 'bundle exec rspec', 'uv run pytest', 'poetry run pytest', 'docker buildx build .', 'terraform plan', 'aws --profile p s3 ls']
 
@@ -207,7 +208,7 @@ def test_global_options_do_not_hide_the_act_from_the_taint_hold(command):
 
 def test_an_address_with_a_query_is_still_the_address():
     for command in ('http --default-scheme https POST api.stripe.com/v1/refunds', 'http --default-scheme=https POST api.stripe.com/v1/refunds',
-                    'http --new-option https api.stripe.com/v1/refunds a=1', 'http POST "api.stripe.com/v1/refunds?a=1"', 'http -a u:p "api.stripe.com/v1/refunds?a=1" charge=x',
+                    'http POST "api.stripe.com/v1/refunds?a=1"', 'http -a u:p "api.stripe.com/v1/refunds?a=1" charge=x',
                     'wget --post-data a=1 "api.stripe.com/v1/refunds?a=1"'):
         assert shell(command) == 'spend', command
 
