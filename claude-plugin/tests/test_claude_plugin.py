@@ -130,8 +130,9 @@ class SkillsOnlyTests(unittest.TestCase):
 
     def test_the_builders_own_name_is_not_in_plugin_files(self):
         # Taken from AXIOM_PRIVATE_NAME, or the home folder, so that no name is written here.
-        name = os.environ.get("AXIOM_PRIVATE_NAME") or os.path.basename(os.path.expanduser("~"))
-        if len(name) < 5 or name == "runner":
+        given, home = os.environ.get("AXIOM_PRIVATE_NAME"), os.path.basename(os.path.expanduser("~"))
+        name = given or home
+        if not given and (len(home) < 5 or home == "runner"):
             self.skipTest("set AXIOM_PRIVATE_NAME to the name to look for")
         self.refuse(re.escape(name))
 

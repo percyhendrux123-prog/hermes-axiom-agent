@@ -237,10 +237,11 @@ def _code_changes_gate(code: str, gate) -> bool:
     if 'axiom' not in code and '.hermes' not in code:
         return False
     blank, _literals = shell_read.read_code(code)
+    bare = shell_read.read_code(code, python=True)[0]
     parts, last = [], 0
     for start, end, text, whole in shell_read.literal_runs(code, blank):
         # ['cat', os.path.expanduser(...)] reads too, unless one of its parts is itself a write
-        reads = text[:1] == "'" and text.split("'")[1] in READ_ONLY_COMMANDS - {'sort'} and not _CODE_CHANGES_RX.search(code[start:end])
+        reads = text[:1] == "'" and text.split("'")[1] in READ_ONLY_COMMANDS - {'sort'} and not _writes_in(code, bare, start, end)
         if (whole or reads) and start >= last:
             if _shell_changes_gate(text, gate):
                 return True
@@ -336,7 +337,12 @@ def _only_reads(cmd, gate) -> bool:
     if not text or len(text) >= shell_read.SCRIPT_CAP:
         return False
     blank, _literals = shell_read.read_code(text, python=cmd.program.startswith(('python', 'pypy')))
-    return not any(blank[m.start()] == text[m.start()] for m in _CODE_CHANGES_RX.finditer(text))      # a comment changes nothing
+    return not _writes_in(text, blank, 0, len(text))
+
+
+def _writes_in(code: str, blank: str, start: int, end: int) -> bool:
+    """A write pattern in this part of the code that does not begin inside a comment or a string."""
+    return any(blank[m.start()] == code[m.start()] for m in _CODE_CHANGES_RX.finditer(code, start, end))
 
 
 def _shell_changes_gate(text: str, gate) -> bool:

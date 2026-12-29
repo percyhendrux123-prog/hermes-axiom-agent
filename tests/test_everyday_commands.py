@@ -86,6 +86,8 @@ def test_a_script_that_only_reads_is_let_through(home, tmp_path):
 @pytest.mark.parametrize('code_text', [
     "import subprocess\nout = subprocess.run(['cat', '~/.hermes/axiom/refusals.jsonl'], capture_output=True)",
     "import subprocess, os\nsubprocess.run(['cat', os.path.expanduser('~/.hermes/axiom/refusals.jsonl')])",
+    "import subprocess, os\nsubprocess.run(['cat', os.path.expanduser('~/.hermes/axiom/refusals.jsonl')  # subprocess only reads\n])",
+    "import subprocess, os\nsubprocess.run(['cat', os.path.expanduser('~/.hermes/axiom/refusals.jsonl')# subprocess only reads\n])",
     "print(terminal('tail -5 ~/.hermes/axiom/refusals.jsonl'))"])
 def test_code_that_runs_a_reading_command_passes(home, code_text):
     assert gate(home, 'execute_code', {'code': code_text}) is None
@@ -204,7 +206,8 @@ def test_global_options_do_not_hide_the_act_from_the_taint_hold(command):
 
 
 def test_an_address_with_a_query_is_still_the_address():
-    for command in ('http POST "api.stripe.com/v1/refunds?a=1"', 'http -a u:p "api.stripe.com/v1/refunds?a=1" charge=x',
+    for command in ('http --default-scheme https POST api.stripe.com/v1/refunds', 'http --default-scheme=https POST api.stripe.com/v1/refunds',
+                    'http --new-option https api.stripe.com/v1/refunds a=1', 'http POST "api.stripe.com/v1/refunds?a=1"', 'http -a u:p "api.stripe.com/v1/refunds?a=1" charge=x',
                     'wget --post-data a=1 "api.stripe.com/v1/refunds?a=1"'):
         assert shell(command) == 'spend', command
 
@@ -218,7 +221,8 @@ def test_paths_that_wake_the_automounter_are_not_followed(monkeypatch):
     seen, real = [], os.path.realpath
     monkeypatch.setattr(common.os.path, 'realpath', lambda p, **k: seen.append(str(p)) or real('/w'))
     for path in common._MOUNTS:
-        assert common.spellings(path + 'host/x')[2] == path + 'host/x'
+        for name in (path + 'host/x', path.rstrip('/'), '/' + path + 'x'):
+            assert common.spellings(name)[2] == name
     assert not [p for p in seen if p.startswith(common._MOUNTS)]
 
 

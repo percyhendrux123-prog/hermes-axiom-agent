@@ -526,7 +526,8 @@ _VALUES = {
     'wget': {'--post-data', '--post-file', '--body-data', '--body-file', '--header', '-O', '--output-document', '-o', '-P', '--method', '-U',
              '--user-agent', '--user', '--password', '-e', '-t', '-T'},
     'http': {'-a', '--auth', '-A', '--auth-type', '--session', '--session-read-only', '--timeout', '--proxy', '-o', '--output', '--verify', '--cert',
-             '--cert-key', '-p', '--print', '-s', '--style', '--pretty', '--raw', '--format-options', '--max-redirects'},
+             '--cert-key', '-p', '--print', '-s', '--style', '--pretty', '--raw', '--format-options', '--max-redirects', '--default-scheme',
+             '--response-charset', '--response-mime', '--boundary', '--ssl', '--ciphers'},
     'gws': {'--params', '--json', '--body', '--format', '--query', '-q'},
     'vercel': _VERCEL_VALUES}
 _VALUES['podman'], _VALUES['fly'] = _VALUES['docker'], _VALUES['flyctl']
@@ -592,7 +593,10 @@ def _addresses(cmd: Command) -> list:
     words = _verbs(cmd)
     if cmd.program == 'wget':
         return words
-    return words[1:2] if words[:1] and words[0].upper() in _METHODS else words[:1]      # http [METHOD] URL [items]
+    # http [METHOD] URL [items]. The word after the method, else the first that can be an address: the value of an option
+    # this file does not know (``--default-scheme https``) is not taken for it.
+    at = next((k + 1 for k, w in enumerate(words) if w in _METHODS), 0)
+    return next(([w] for w in words[at:] if re.search(r'[./:]', w)), words[at:at + 1])
 
 
 _METHODS = {'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'}
