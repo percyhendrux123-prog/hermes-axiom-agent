@@ -1,13 +1,13 @@
 name: hermes-axiom-agent
 title: Axiom Agent
-version: "0.2.0"
+version: "0.4.2"
 description: "Adds the nine-article Axiom Doctrine, reports enabled enforcer plugins, and enforces Articles I, II and IX itself with tool-call gates (log-only by default)."
 author: Deploy Axiom
 license: MIT
 api_version: 1
 requires_hermes: ">=0.23.6"
 provides_tools: []
-provides_hooks: [pre_llm_call, pre_tool_call, post_tool_call, subagent_start, on_kanban_worker_spawned, on_session_end, post_approval_response]
+provides_hooks: [pre_llm_call, pre_tool_call, post_tool_call, transform_llm_output, subagent_start, subagent_stop, on_kanban_worker_spawned, on_session_end, pre_approval_request, post_approval_response]
 config_schema:
   inject:
     type: bool
@@ -23,6 +23,37 @@ config_schema:
     choices: ["off", log, enforce]
     default: log
     description: "Articles I, II and IX gates. log records what would be blocked, held or redacted and changes nothing; enforce blocks, holds and redacts; off disables them. An invalid value is treated as enforce."
+  enforce_articles:
+    type: list
+    default: []
+    description: "Articles (I, II, IX) to enforce one at a time while enforcement is log. Unknown entries are ignored; the list can only make a gate stricter."
+  egress_guard:
+    type: str
+    default: log
+    description: "Egress guard (Article II, data leaving in a URL): off, log or enforce, or a mapping per tier {data, query, pay, reply}. enforcement: enforce turns every tier on unless it is off. An invalid value reads as log and is recorded."
+  owner_senders:
+    type: list
+    default: []
+    description: "Chat senders who are the owner, as platform:sender_id. Local sessions always are."
+  session_enforce:
+    type: str
+    default: "off"
+    description: "Enforce the Article II hold in cron and subagent sessions only: off, log or enforce, or a mapping {mode, sessions, categories}. A malformed value reads as log and is recorded."
+  state_home:
+    type: str
+    choices: [own, root]
+    default: own
+    description: "root makes a profile write its records to the root Hermes home."
+  persist_guard:
+    type: str
+    choices: ["off", log, enforce]
+    default: log
+    description: "Persistence write-guard (Article II): memory, skill, rules-file, handoff, cron and card writes from a session that read untrusted content. log records WOULD_HOLD and PERSIST_SEEN; enforce holds for owner approval. Writes to the gate's own settings are held in every session once any guard enforces. Raised to enforce when enforcement is enforce or II is in enforce_articles. An invalid value is treated as enforce."
+  relay_guard:
+    type: str
+    choices: ["off", log, enforce]
+    default: "off"
+    description: "Relay guard (Article II across agent handoffs: subagents, cards, comments, handoffs, agent CLIs). Explicit and separate: global enforcement and enforce_articles never raise it. log records WOULD_HOLD / RELAY_SEEN / RELAY_LABEL and changes nothing; enforce holds and wraps relayed text as evidence. An invalid or unreadable value is treated as off and recorded (RELAY_CONFIG_ERROR). Relay work is time-bounded and never changes another check's decision."
   calm:
     type: str
     choices: ["off", log, enforce]

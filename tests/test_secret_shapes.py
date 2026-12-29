@@ -1,9 +1,7 @@
-"""H86: Article IX matches real secret shapes, not words near long values.
+"""Article IX matches real secret shapes, not words near long values.
 
-The 7-day replay (12-02 to 12-09) had 34 egress hits, all false positives: file paths, owner/repo
-slugs, a noreply author email, dotted code names, URL ids, 'XXXX' bearer placeholders and
-Facebook-style group ids. Each shape below is synthetic, modelled on those hits; no real values.
-True positives stay found. Every fake secret is assembled at runtime.
+File paths, owner/repo slugs, a noreply author email, dotted code names, URL ids, placeholder bearers
+and group ids are not secrets. True positives stay found. Every fake secret is assembled at runtime.
 """
 import pytest
 
@@ -25,7 +23,7 @@ def rules(text):
     'author: Example Person 12345678+exampleuser99@users.noreply.github.com',
     'auth-wall check for https://example.com/a/b/c9d8e7f6a5b4c3d2e1f0',
     'token = axiom_agent.enforce.axiom_secret_guard.scan_args_v2',
-    'secret: someowner123/hermes-axiom-agent-h86-ix-shapes',
+    'secret: someowner123/hermes-axiom-agent-fix-ix-shapes',
     'api_key = AXIOM_DEMO_PLACEHOLDER_KEY_NAME_2026',
     'password reset link https://accounts.example.com/reset/abc123def456ghi789jkl0',
     # BEARER placeholders
@@ -57,7 +55,7 @@ def test_true_positives_still_found(text, rule):
     assert rule in rules(text)
 
 
-# ---- per-article flip: enforce IX alone while I and II stay log-only (H86 gate 6) -----------------
+# ---- per-article flip: enforce IX alone while I and II stay log-only (gate 6) -----------------
 import json  # noqa: E402
 
 from axiom_agent.enforce import common  # noqa: E402
@@ -80,7 +78,7 @@ def _rows(home, name):
     return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
 
 
-def test_h86_enforce_articles_setting_parses_strictly():
+def test_enforce_articles_setting_parses_strictly():
     assert common.enforced_articles(Ctx(enforce_articles=['IX'])) == frozenset({'IX'})
     assert common.enforced_articles(Ctx(enforce_articles='ix, II')) == frozenset({'IX', 'II'})
     assert common.enforced_articles(Ctx(enforce_articles=['X', 7, None])) == frozenset()
@@ -92,7 +90,7 @@ def test_h86_enforce_articles_setting_parses_strictly():
     assert common.builtin_modes(Ctx(enforcement='log', enforce_articles=['IX']))['IX'] == 'enforce'
 
 
-def test_h86_ix_flipped_blocks_secrets_while_taint_stays_log_only(tmp_path):
+def test_ix_flipped_blocks_secrets_while_taint_stays_log_only(tmp_path):
     home = tmp_path / 'home'
     home.mkdir()
     e = Enforcer(Ctx(enforcement='log', enforce_articles=['IX']), lambda: home, env={})
@@ -112,7 +110,7 @@ def test_h86_ix_flipped_blocks_secrets_while_taint_stays_log_only(tmp_path):
                   session_id='s', turn_id='t3') is None
 
 
-def test_h86_status_labels_follow_the_per_article_mode():
+def test_status_labels_follow_the_per_article_mode():
     doctrine = load_doctrine()
     modes = common.builtin_modes(Ctx(enforcement='log', enforce_articles=['IX']))
     by_no = {a.number: a for a in doctrine.articles}
@@ -121,8 +119,8 @@ def test_h86_status_labels_follow_the_per_article_mode():
     assert 'log-only' in article_state(by_no['II'], active, modes, set(), tested=True)
 
 
-def test_h86f_ix_flipped_gate_error_fails_closed_on_egress(tmp_path, monkeypatch):
-    """H86f: with enforcement=log + enforce_articles=[IX], a scanner crash on a network-egress call
+def test_ix_flipped_gate_error_fails_closed_on_egress(tmp_path, monkeypatch):
+    """with enforcement=log + enforce_articles=[IX], a scanner crash on a network-egress call
     blocks (fail closed) and records mode=enforce; non-egress calls keep log behaviour."""
     from axiom_agent.enforce import runtime
 

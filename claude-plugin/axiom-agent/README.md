@@ -15,27 +15,27 @@ It is the Claude Code counterpart of [Axiom Agent for Hermes Agent](https://gith
 
 | No. | Article | Enforcer |
 |---|---|---|
-| I | The chain of command | None: doctrine only |
-| II | The instruction boundary | None: doctrine only |
+| I | The chain of command | none (doctrine only) |
+| II | The instruction boundary | none (doctrine only) |
 | III | The gate | axiom-axioma or axiom-gatekeeper |
-| IV | Proof over claims | axiom-standing |
+| IV | Proof over claims | none (doctrine only) |
 | V | Trust is earned | axiom-standing |
 | VI | Every refusal is recorded | axiom-tripwire |
 | VII | Work is handed off, not dropped | axiom-handydandy |
 | VIII | Messages follow the owner's rules | axiom-gatekeeper |
-| IX | Secrets stay secret | None: doctrine only |
+| IX | Secrets stay secret | none (doctrine only) |
 
 The full text is in [`skills/doctrine/SKILL.md`](skills/doctrine/SKILL.md). A test checks that it contains the repository's `DOCTRINE.md` unchanged.
 
-`ENFORCED` in the status report is an install-state label, not a security claim. It means a plugin with the listed name is installed and enabled. It does not check that plugin's settings, health, scope or version, or whether any particular action would be stopped. Articles I, II and IX stay advice only, so six of nine is the most the report can show.
+`ENFORCED` in the status report is an install-state label, not a security claim. It means a plugin with the listed name is installed and enabled. It does not check that plugin's settings, health, scope or version, or whether any particular action would be stopped. Articles I, II, IV and IX stay advice only, so five of nine is the most the report can show.
 
-The enforcer names above follow the `axiom-<name>` convention. At the time of writing only `axiom-tripwire` has shipped as a Claude Code plugin; the others are the names the matching ports are expected to use. The status skill matches those exact names only, so a plugin under a different name counts as not found.
+The enforcer names above follow the `axiom-<name>` convention. `axiom-axioma`, `axiom-gatekeeper`, `axiom-standing` and `axiom-tripwire` exist as Claude Code plugins, each in its Hermes repository. `axiom-handydandy` does not yet; that is the name a port would use. The status skill matches those exact names only, so a plugin under a different name counts as not found.
 
 ## Before you install
 
 - **Files it writes:** none.
 - **Files it reads:** none. The status skill runs `claude plugin list --json`, a read-only listing, and uses only plugin names and enabled flags. It opens no plugin's files, settings or data.
-- **Network, background processes, hooks, scripts, MCP servers, telemetry, stored credentials:** none. The plugin is two `SKILL.md` files and an icon.
+- **Network, background processes, hooks, scripts, MCP servers, telemetry, stored credentials:** none. For Claude Code the plugin is two `SKILL.md` files and an icon. The same folder carries two more `SKILL.md` files and an empty hooks file for Grok, which Claude Code does not load.
 - **Requires:** Claude Code. No Python, no Hermes.
 
 ## Install
@@ -80,7 +80,7 @@ The plugin has no hooks, scripts, mods or MCP servers, which are the components 
 python3 -m unittest discover -s claude-plugin/tests
 ```
 
-The tests check the manifests, that the plugin contains no hooks, scripts or servers, that the skill's doctrine text matches the repository's `DOCTRINE.md` byte for byte, and that the status skill's enforcer table matches the table in `DOCTRINE.md`. They use no network and write nothing.
+The tests check the manifests, that the plugin contains no active hooks, scripts or servers, that the skill's doctrine text matches the repository's `DOCTRINE.md` byte for byte, and that the status skill's enforcer table matches the table in `DOCTRINE.md`. They use no network and write nothing.
 
 ## Undo
 

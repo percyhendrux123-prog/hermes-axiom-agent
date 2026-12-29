@@ -51,7 +51,7 @@ class ManifestTests(unittest.TestCase):
         p = self.plugin
         self.assertEqual(p["name"], "axiom-agent")
         self.assertEqual(p["displayName"], "Axiom Agent")
-        self.assertEqual(p["version"], "0.1.0")
+        self.assertEqual(p["version"], "0.1.1")
         self.assertEqual(p["author"], {"name": "Deploy Axiom"})
         self.assertEqual(p["license"], "MIT")
         self.assertEqual(p["homepage"], p["repository"])
@@ -126,9 +126,18 @@ class SkillsOnlyTests(unittest.TestCase):
             self.assertIsNone(re.search(r"^!`|```!", text, re.M), path)
 
     def test_no_private_data_in_plugin_files(self):
-        # Literals are split so this file does not contain what it searches for.
-        home, owner = "/Us" + "ers/", "percy" + "keith"
-        pattern = re.compile(re.escape(home) + "|" + owner + r"|@(?!deploy-axiom-agent\b)[\w.-]+\.(com|org|net)|sk-[A-Za-z0-9]{10,}")
+        self.refuse(r"/(?:Users|home)/\w+|@(?!deploy-axiom-agent\b)[\w.-]+\.(com|org|net)|sk-[A-Za-z0-9]{10,}")
+
+    def test_the_builders_own_name_is_not_in_plugin_files(self):
+        # Taken from AXIOM_PRIVATE_NAME, or the home folder, so that no name is written here.
+        given, home = os.environ.get("AXIOM_PRIVATE_NAME"), os.path.basename(os.path.expanduser("~"))
+        name = given or home
+        if not given and (len(home) < 5 or home == "runner"):
+            self.skipTest("set AXIOM_PRIVATE_NAME to the name to look for")
+        self.refuse(re.escape(name))
+
+    def refuse(self, pattern):
+        pattern = re.compile(pattern)
         for root, _, files in os.walk(PLUGIN):
             for name in files:
                 if name.endswith(".png"):
@@ -183,8 +192,8 @@ class StatusTableTests(unittest.TestCase):
 
     def test_doctrine_only_articles_and_ceiling(self):
         table = self.status_table()
-        self.assertEqual({k for k, v in table.items() if not v}, {"I", "II", "IX"})
-        self.assertEqual(sum(1 for v in table.values() if v), 6)
+        self.assertEqual({k for k, v in table.items() if not v}, {"I", "II", "IV", "IX"})
+        self.assertEqual(sum(1 for v in table.values() if v), 5)
 
     def test_status_skill_states_limits(self):
         text = slurp(STATUS_SKILL)
@@ -199,6 +208,15 @@ class ReadmeTests(unittest.TestCase):
         self.assertIn("claude plugin install axiom-agent@deploy-axiom-agent", text)
         self.assertIn("## Known gaps", text)
         self.assertIn("No per-turn injection", text)
+
+    def test_readme_table_and_ceiling_match_the_status_skill(self):
+        text = slurp(os.path.join(PLUGIN, "README.md"))
+        rows = lambda t: [l.strip() for l in t.splitlines() if re.match(r"\| (?:I|II|III|IV|V|VI|VII|VIII|IX) \|", l)]
+        plain = lambda row: [c.strip().replace(" or ", ", ") for c in row.strip("|").split("|")]
+        self.assertEqual([plain(r) for r in rows(text)], [plain(r) for r in rows(slurp(STATUS_SKILL))])
+        for page in (text, slurp(STATUS_SKILL)):
+            self.assertIn("Articles I, II, IV and IX", page)
+            self.assertIn("five of nine", page)
 
     def test_readme_makes_no_certification_claims(self):
         text = slurp(os.path.join(PLUGIN, "README.md")).lower()

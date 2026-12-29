@@ -2,8 +2,8 @@ name: hermes-axiom-agent
 title: Axiom Agent
 repo: https://github.com/percyhendrux123-prog/hermes-axiom-agent
 sha: "TBD"
-version: "0.2.0"
-description: "Adds the nine-article Axiom Doctrine, reports enabled enforcer plugins, and enforces Articles I, II and IX itself through pre_tool_call gates: delegation scope, a per-turn taint hold, and a secret/PII guard. Log-only by default. Writes only under <HERMES_HOME>/axiom/; makes no network calls."
+version: "0.4.2"
+description: "Adds the nine-article Axiom Doctrine, reports enabled enforcer plugins, and enforces Articles I, II and IX itself through pre_tool_call gates: delegation scope, a per-turn taint hold, and a secret/PII guard. Log-only by default. Writes only under <HERMES_HOME>/axiom/ and, for a profile, the root home's axiom/ (relay guard on, or state_home root); makes no network calls."
 maintainer: percyhendrux123-prog
 tier: community
 category: automation
@@ -11,6 +11,6 @@ requires_hermes: ">=0.23.6"
 platforms: [linux, macos]
 capabilities:
   provides_tools: []
-  provides_hooks: [pre_llm_call, pre_tool_call, post_tool_call, subagent_start, on_kanban_worker_spawned, on_session_end, post_approval_response]
+  provides_hooks: [pre_llm_call, pre_tool_call, post_tool_call, transform_llm_output, subagent_start, subagent_stop, on_kanban_worker_spawned, on_session_end, pre_approval_request, post_approval_response]
   provides_middleware: []
   requires_env: []

@@ -18,6 +18,7 @@ import json
 from pathlib import Path
 import re
 
+from . import trust
 from .common import ConfigError, is_outbound, read_capped, tool_base, tool_level
 
 LEVELS = {'L0': 0, 'L1': 1, 'L2': 2, 'L3': 3}
@@ -104,7 +105,7 @@ class ScopeManifest:
 def load_scopes(path: Path) -> dict[str, ScopeManifest]:
     """``scopes.json``: optional {"subagent": {...}, "kanban_worker": {...}, "profiles": {name: {...}}}.
     Missing file -> spec defaults. Malformed -> ConfigError (fail closed)."""
-    text = read_capped(path)
+    text = read_capped(Path(trust.locked(path.name) or path), owned=True)
     data = {} if text is None else _json(text)
     if not isinstance(data, dict) or set(data) - {'subagent', 'kanban_worker', 'profiles'}:
         raise ConfigError('scopes.json must be an object with subagent, kanban_worker, profiles')
