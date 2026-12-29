@@ -525,9 +525,11 @@ _VALUES = {
     'npm': {'--prefix', '-w', '--workspace'}, 'pnpm': {'--filter', '-F', '-C', '--dir'}, 'yarn': {'--cwd'},
     'wget': {'--post-data', '--post-file', '--body-data', '--body-file', '--header', '-O', '--output-document', '-o', '-P', '--method', '-U',
              '--user-agent', '--user', '--password', '-e', '-t', '-T'},
+    # every option of HTTPie and xh that takes a value
     'http': {'-a', '--auth', '-A', '--auth-type', '--session', '--session-read-only', '--timeout', '--proxy', '-o', '--output', '--verify', '--cert',
-             '--cert-key', '-p', '--print', '-s', '--style', '--pretty', '--raw', '--format-options', '--max-redirects', '--default-scheme',
-             '--response-charset', '--response-mime', '--boundary', '--ssl', '--ciphers'},
+             '--cert-key', '--cert-key-pass', '-p', '--print', '-P', '--history-print', '-s', '--style', '--pretty', '--raw', '--format-options',
+             '--max-redirects', '--max-headers', '--default-scheme', '--response-charset', '--response-mime', '--boundary', '--ssl', '--ciphers',
+             '--bearer', '--http-version', '--resolve', '--interface', '--unix-socket'},
     'gws': {'--params', '--json', '--body', '--format', '--query', '-q'},
     'vercel': _VERCEL_VALUES}
 _VALUES['podman'], _VALUES['fly'] = _VALUES['docker'], _VALUES['flyctl']
