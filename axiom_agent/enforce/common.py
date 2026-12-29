@@ -501,6 +501,8 @@ def _tail_regex(tails: list[str]):
     return re.compile(r'(?:^|[/~\s\'"=])(?:' + '|'.join(parts) + r')(?=$|[/\s\'"])', re.I)
 
 
+# On macOS a name under these asks the automounter, which can take ten seconds to say no: more than a hook has.
+_MOUNTS = ('/home/', '/net/', '/Network/') if os.uname().sysname == 'Darwin' else ('/net/',)
 _RULE_NAMES = {'agents.md', 'claude.md', 'hermes.md', 'soul.md', 'gemini.md', 'policy.md', 'user.md', 'memory.md'}
 
 
@@ -517,7 +519,7 @@ def _named(path: str) -> str:
     if folder.lower() == home.lower() or re.search(r'/\.(?:hermes|claude|codex)(?:/|$)', folder, re.I):
         return os.path.join(folder, loud)
     try:
-        if os.path.exists(path):
+        if not path.startswith(_MOUNTS) and os.path.exists(path):
             there = os.listdir(folder)
             return os.path.join(folder, loud) if loud in there and name not in there else path
     except OSError:
@@ -529,7 +531,7 @@ def spellings(path: str) -> list[str]:
     """A path as written, normalised, and as the file it really is once links are followed."""
     full = os.path.normpath(os.path.expandvars(os.path.expanduser(path[:4096])))
     try:
-        real = os.path.realpath(full) if os.path.isabs(full) else full
+        real = os.path.realpath(full) if os.path.isabs(full) and not full.startswith(_MOUNTS) else full
     except (OSError, ValueError):
         real = full
     return [path, full, _named(real)]

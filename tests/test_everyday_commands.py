@@ -57,6 +57,7 @@ def test_shell_changes_to_the_gate_wait(home, command):
 
 @pytest.mark.parametrize('code_text', [
     "import subprocess\nsubprocess.run(['rm', '-rf', '~/.hermes/axiom'])", "terminal('rm ~/.hermes/axiom/trust.json')",
+    "import subprocess\nsubprocess.run(['cat', open('/h/.hermes/axiom/trust.json', 'w').name])",
     "import subprocess\nsubprocess.run(['cp', src, '/h/.hermes/axiom/trust.json'])"])
 def test_code_that_runs_such_a_command_waits(home, code_text):
     assert gate(home, 'execute_code', {'code': code_text}) == 'approve'
@@ -75,7 +76,7 @@ def test_reading_the_gates_files_or_working_beside_them_passes(home, command):
 
 def test_a_script_that_only_reads_is_let_through(home, tmp_path):
     (tmp_path / 'report.py').write_text('import sys\nprint(len(open(sys.argv[1]).read()))\n')
-    (tmp_path / 'noted.py').write_text('# subprocess is not used in this report\nprint(42)\n')
+    (tmp_path / 'noted.py').write_text('# subprocess is not used in this report\nprint(42)# subprocess\n')
     (tmp_path / 'edit.py').write_text("import sys\nopen(sys.argv[1], 'w').write('{}')\n")
     for name, expect in (('report.py', None), ('noted.py', None), ('edit.py', 'approve')):
         assert gate(home, 'terminal', {'command': f'python3 {tmp_path}/{name} ~/.hermes/axiom/refusals.jsonl'}) == expect
@@ -178,6 +179,7 @@ QUIET = [
     'cat /dev/null > /tmp/scratch.log', 'truncate -s 0 /tmp/scratch.log', 'cp /dev/null /tmp/scratch.log',
     'curl --data-urlencode note=https://api.stripe.com/v1/refunds http://localhost:8000/echo', 'curl -d @x -H "R: https://slack.com/api/chat.postMessage" http://localhost/x',
     'find . -exec printf a {} \\; -exec printf b {} \\;',
+    'http POST localhost:8000/x note=https://api.stripe.com/v1/refunds', 'http -a u:p GET api.stripe.com/v1/refunds',
     'chronic git status', 'bundle exec rspec', 'uv run pytest', 'poetry run pytest', 'docker buildx build .', 'terraform plan', 'aws --profile p s3 ls']
 
 
@@ -199,6 +201,25 @@ def test_dry_runs_and_look_alikes_are_left_alone(command):
 @pytest.mark.parametrize('command', ['gh -R o/r pr merge 3', 'aws --profile p ses send-email --to a', 'yarn workspace web publish'])
 def test_global_options_do_not_hide_the_act_from_the_taint_hold(command):
     assert common.hold_category('terminal', {'command': command}) in ('send', 'egress')
+
+
+def test_an_address_with_a_query_is_still_the_address():
+    for command in ('http POST "api.stripe.com/v1/refunds?a=1"', 'http -a u:p "api.stripe.com/v1/refunds?a=1" charge=x',
+                    'wget --post-data a=1 "api.stripe.com/v1/refunds?a=1"'):
+        assert shell(command) == 'spend', command
+
+
+def test_each_find_clause_ends_where_find_ends_it():
+    cmds, _clean = shell_read.commands('find . -exec printf %s + {} \\; -exec rm {} +')
+    assert [c.words for c in cmds[1:]] == [['printf', '%s', '+', '{}'], ['rm', '{}']]
+
+
+def test_paths_that_wake_the_automounter_are_not_followed(monkeypatch):
+    seen, real = [], os.path.realpath
+    monkeypatch.setattr(common.os.path, 'realpath', lambda p, **k: seen.append(str(p)) or real('/w'))
+    for path in common._MOUNTS:
+        assert common.spellings(path + 'host/x')[2] == path + 'host/x'
+    assert not [p for p in seen if p.startswith(common._MOUNTS)]
 
 
 def test_a_small_command_cannot_grow_without_limit():
@@ -230,7 +251,7 @@ def test_at_most_eight_scripts_are_opened_whatever_is_in_them(tmp_path, monkeypa
     assert len(opened) == 8
 
 
-@pytest.mark.parametrize('text,looks', [('print("click")', True), ('# click the button\nprint(page_info())', True), ('click_at_xy(1, 2)', False),
+@pytest.mark.parametrize('text,looks', [('print("click")', True), ('print(f"click {page_info()}")', True), ('print(f"{click_at_xy(1, 2)}")', False), ('# click the button\nprint(page_info())', True), ('click_at_xy(1, 2)', False),
                                         ('print(js("document.forms[0].submit()"))', False), ('f("click")', False)])
 def test_printed_words_do_not_press_a_button(text, looks):
     from axiom_agent.enforce import axiom_egress_guard as eg

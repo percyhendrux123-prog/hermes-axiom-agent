@@ -429,7 +429,7 @@ class _Reader:
             for word in args + [';']:
                 if clause is None:
                     clause = [] if word in ('-exec', '-execdir', '-ok', '-okdir', '-x', '-X', '--exec', '--exec-batch') else None
-                elif word in (';', '+'):
+                elif word == ';' or word == '+' and program == 'find' and clause[-1:] == ['{}']:
                     self._emit(Command([]), [(w, True) for w in clause], depth + 1)
                     clause = None
                 else:
@@ -523,9 +523,14 @@ _VALUES = {
     'heroku': {'-a', '--app', '-r', '--remote'}, 'railway': {'-s', '--service', '-e', '--environment'}, 'hermes': {'-p', '--profile'},
     'stripe': {'--api-key', '--project-name', '-p', '--config', '--color', '--device-name', '--log-level', '--stripe-account', '--stripe-version'},
     'npm': {'--prefix', '-w', '--workspace'}, 'pnpm': {'--filter', '-F', '-C', '--dir'}, 'yarn': {'--cwd'},
+    'wget': {'--post-data', '--post-file', '--body-data', '--body-file', '--header', '-O', '--output-document', '-o', '-P', '--method', '-U',
+             '--user-agent', '--user', '--password', '-e', '-t', '-T'},
+    'http': {'-a', '--auth', '-A', '--auth-type', '--session', '--session-read-only', '--timeout', '--proxy', '-o', '--output', '--verify', '--cert',
+             '--cert-key', '-p', '--print', '-s', '--style', '--pretty', '--raw', '--format-options', '--max-redirects'},
     'gws': {'--params', '--json', '--body', '--format', '--query', '-q'},
     'vercel': _VERCEL_VALUES}
 _VALUES['podman'], _VALUES['fly'] = _VALUES['docker'], _VALUES['flyctl']
+_VALUES['https'] = _VALUES['xh'] = _VALUES['xhs'] = _VALUES['http']
 # A first word that only looks: ``netlify logs deploy``, ``kubectl auth can-i delete pods``.
 _LOOKS = {'logs', 'log', 'open', 'list', 'ls', 'help', 'status', 'inspect', 'tail', 'info', 'docs', 'whoami', 'get', 'describe', 'explain', 'auth',
           'show', 'search', 'view', 'completion'}
@@ -580,6 +585,19 @@ def _curl(args: list) -> tuple[str, list]:
     return method or ('GET' if get else 'POST' if body else 'PUT' if upload else 'GET'), urls
 
 
+def _addresses(cmd: Command) -> list:
+    """Where a web client sends to. Form data and header values may name an address too; those are not it."""
+    if cmd.program == 'curl':
+        return _curl(cmd.args)[1]
+    words = _verbs(cmd)
+    if cmd.program == 'wget':
+        return words
+    return words[1:2] if words[:1] and words[0].upper() in _METHODS else words[:1]      # http [METHOD] URL [items]
+
+
+_METHODS = {'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'}
+
+
 def _http_method(cmd: Command) -> str:
     program, args = cmd.program, cmd.args
     if program == 'curl':
@@ -592,7 +610,7 @@ def _http_method(cmd: Command) -> str:
                 return 'POST'
         return 'GET'
     for word in args:
-        if word.upper() in ('GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'):
+        if word.upper() in _METHODS:
             return word.upper()
     items = [w for w in args if not w.startswith('-')]
     data = any(re.match(r'^[\w.\[\]-]{1,200}(?::=|=(?!=)|@)', w) for w in items) or any(w.startswith('--raw') for w in args)
@@ -691,8 +709,7 @@ def _kind(cmd: Command) -> str | None:
     if {'--help', '-h'} & set(args) and program not in _SQL_TOOLS | {'curl', 'wget', 'gsutil'} and program not in _DELETERS or program == 'man':
         return None
     if program in ('curl', 'wget', 'http', 'https', 'xh', 'xhs'):
-        # an address is a bare word; key=value and what an option carries are data
-        target = ' '.join(_curl(args)[1] if program == 'curl' else [w for w in args if not w.startswith('-') and '=' not in w.split('://')[0]])
+        target = ' '.join(_addresses(cmd))
         spend, send = _STRIPE_URL.search(target), _SEND_HOSTS.search(target)
         if (spend or send) and _http_method(cmd) in _WRITES:
             return SPEND if spend else MESSAGE
@@ -856,11 +873,16 @@ class Literal:
     shown: bool        # printed, logged, matched, or a docstring
 
 
-def read_code(code: str) -> tuple[str, list[Literal]]:
-    """(the code with comments and the insides of its strings blanked, at the same length; those strings)."""
+_OPENS_PYTHON = re.compile(_OPENS.pattern.replace(r'(?:^|(?<=\s))\#', r'\#', 1).replace(r'^[ \t]{0,200}//[^\n]*|', '', 1), re.S | re.M)
+
+
+def read_code(code: str, python: bool = False) -> tuple[str, list[Literal]]:
+    """(the code with comments and the insides of its strings blanked, at the same length; those strings). In Python a
+    ``#`` outside a string always starts a comment; in other languages only after a space."""
+    opens = _OPENS_PYTHON if python else _OPENS
     parts, literals, last, at, prefix, unclosed = [], [], 0, 0, None, {}
     while True:
-        m = _OPENS.search(code, at)
+        m = opens.search(code, at)
         if not m:
             break
         mark, at = m.group(0), m.end()

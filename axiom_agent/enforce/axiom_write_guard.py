@@ -239,7 +239,8 @@ def _code_changes_gate(code: str, gate) -> bool:
     blank, _literals = shell_read.read_code(code)
     parts, last = [], 0
     for start, end, text, whole in shell_read.literal_runs(code, blank):
-        reads = text[:1] == "'" and text.split("'")[1] in READ_ONLY_COMMANDS - {'sort'}      # ['cat', os.path.expanduser(...)]
+        # ['cat', os.path.expanduser(...)] reads too, unless one of its parts is itself a write
+        reads = text[:1] == "'" and text.split("'")[1] in READ_ONLY_COMMANDS - {'sort'} and not _CODE_CHANGES_RX.search(code[start:end])
         if (whole or reads) and start >= last:
             if _shell_changes_gate(text, gate):
                 return True
@@ -334,7 +335,7 @@ def _only_reads(cmd, gate) -> bool:
     text = shell_read._script_text(path) if os.path.isabs(path) else ''
     if not text or len(text) >= shell_read.SCRIPT_CAP:
         return False
-    blank, _literals = shell_read.read_code(text)
+    blank, _literals = shell_read.read_code(text, python=cmd.program.startswith(('python', 'pypy')))
     return not any(blank[m.start()] == text[m.start()] for m in _CODE_CHANGES_RX.finditer(text))      # a comment changes nothing
 
 

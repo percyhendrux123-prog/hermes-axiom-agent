@@ -261,7 +261,8 @@ Tools are recognised by what they do as well as by name: `sendMessage`, `send_to
 `mail__forward` are sends; a tool handed a web address is a web request; `bash` or `run_command` from
 another server is read like the terminal, and so is text typed into a running process. An MCP server
 you have not listed as your own is outside: its results are untrusted and what it is given is scanned
-like a send. Paths are compared without regard to case and after links are followed; bare names such as
+like a send. Paths are compared without regard to case and after links are followed (not under network
+folders such as `/net`, where asking can take longer than a hook has); bare names such as
 `USER.md` count in capitals, in your home or an agent's folder, or when they open a file so named.
 
 Shell text is split into commands before it is judged, so `env CI=1 npx netlify deploy`,

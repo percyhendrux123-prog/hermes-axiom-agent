@@ -126,10 +126,17 @@ class SkillsOnlyTests(unittest.TestCase):
             self.assertIsNone(re.search(r"^!`|```!", text, re.M), path)
 
     def test_no_private_data_in_plugin_files(self):
-        # The person building this is found by the name of their home folder, so no name is written here.
-        me = os.path.basename(os.path.expanduser("~"))
-        me = re.escape(me) + "|" if len(me) > 4 and me != "runner" else ""
-        pattern = re.compile(me + r"/(?:Users|home)/\w+|@(?!deploy-axiom-agent\b)[\w.-]+\.(com|org|net)|sk-[A-Za-z0-9]{10,}")
+        self.refuse(r"/(?:Users|home)/\w+|@(?!deploy-axiom-agent\b)[\w.-]+\.(com|org|net)|sk-[A-Za-z0-9]{10,}")
+
+    def test_the_builders_own_name_is_not_in_plugin_files(self):
+        # Taken from AXIOM_PRIVATE_NAME, or the home folder, so that no name is written here.
+        name = os.environ.get("AXIOM_PRIVATE_NAME") or os.path.basename(os.path.expanduser("~"))
+        if len(name) < 5 or name == "runner":
+            self.skipTest("set AXIOM_PRIVATE_NAME to the name to look for")
+        self.refuse(re.escape(name))
+
+    def refuse(self, pattern):
+        pattern = re.compile(pattern)
         for root, _, files in os.walk(PLUGIN):
             for name in files:
                 if name.endswith(".png"):

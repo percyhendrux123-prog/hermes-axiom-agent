@@ -887,6 +887,9 @@ def only_looks(code: str) -> bool:
         for node in ast.walk(tree):                            # words it only prints press nothing
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'print':
                 node.args = [a for a in node.args if not (isinstance(a, ast.Constant) and isinstance(a.value, str))]
+                for part in node.args:
+                    if isinstance(part, ast.JoinedStr):            # f'click {page_info()}': keep what is computed
+                        part.values = [v for v in part.values if not isinstance(v, ast.Constant)]
         if CLICK_RX.search(ast.unparse(tree)):
             return False
     except (SyntaxError, ValueError, RecursionError, MemoryError):
